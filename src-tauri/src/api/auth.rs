@@ -31,37 +31,28 @@ pub fn save_config(config: &YandexConfig) -> Result<(), String> {
 }
 
 pub fn load_config() -> Result<YandexConfig, String> {
-    let new_config_path = dirs::config_dir()
+    let config_path = dirs::config_dir()
         .ok_or("Failed to get config directory")?
         .join("wyandexmusic")
         .join("session.json");
 
-    if new_config_path.exists() {
-        let json = std::fs::read_to_string(&new_config_path)
+    let mut config = if config_path.exists() {
+        let json = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config: {}", e))?;
+        serde_json::from_str(&json)
+            .map_err(|e| format!("Failed to parse config: {}", e))?
+    } else {
+        YandexConfig {
+            access_token: None,
+            user_id: None,
+            device_id: None,
+        }
+    };
 
-        return serde_json::from_str(&json)
-            .map_err(|e| format!("Failed to parse config: {}", e));
-    }
-
-    let old_config_path = dirs::config_dir()
-        .ok_or("Failed to get config directory")?
-        .join("yandexarbuz")
-        .join("session.json");
-
-    if old_config_path.exists() {
-        let json = std::fs::read_to_string(&old_config_path)
-            .map_err(|e| format!("Failed to read old config: {}", e))?;
-
-        let config: YandexConfig = serde_json::from_str(&json)
-            .map_err(|e| format!("Failed to parse old config: {}", e))?;
-
+    if config.device_id.as_deref().unwrap_or("").is_empty() {
+        config.device_id = Some(uuid::Uuid::new_v4().to_string());
         let _ = save_config(&config);
-        return Ok(config);
     }
 
-    Ok(YandexConfig {
-        access_token: None,
-        user_id: None,
-    })
+    Ok(config)
 }

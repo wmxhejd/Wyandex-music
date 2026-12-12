@@ -13,10 +13,15 @@ impl YandexApiClient {
     }
 
     pub fn get_playlist_cover_url(&self, playlist: &Playlist, size: u32) -> Option<String> {
-        let cover_uri = playlist.cover.as_ref().and_then(|c| {
-            c.uri.clone()
-                .or_else(|| c.items_uri.as_ref().and_then(|items| items.first().cloned()))
-        }).or_else(|| playlist.og_image.clone());
+        let cover_uri = playlist
+            .cover
+            .as_ref()
+            .and_then(|c| {
+                c.uri
+                    .clone()
+                    .or_else(|| c.items_uri.as_ref().and_then(|items| items.first().cloned()))
+            })
+            .or_else(|| playlist.og_image.clone());
 
         cover_uri.map(|uri| {
             let formatted = uri.replace("%%", &format!("{}x{}", size, size));
@@ -33,12 +38,13 @@ impl YandexApiClient {
 
         #[derive(Debug, Deserialize)]
         struct PlaylistDetails {
-            tracks: Vec<PlaylistTrackItem>,
+            #[serde(default)]
+            tracks: Vec<Option<PlaylistTrackItem>>,
         }
 
         #[derive(Debug, Deserialize)]
         struct PlaylistTrackItem {
-            track: Track,
+            track: Option<Track>,
         }
 
         let wrapper: YandexResponse<PlaylistDetails> = response
@@ -46,6 +52,12 @@ impl YandexApiClient {
             .await
             .map_err(|e| format!("Failed to parse playlist tracks: {}", e))?;
 
-        Ok(wrapper.result.tracks.into_iter().map(|item| item.track).collect())
+        Ok(wrapper
+            .result
+            .tracks
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.track.map(|t| t.normalize_cover()))
+            .collect())
     }
 }

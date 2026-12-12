@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Disc3, Play } from "lucide-react";
 import TrackList from "./TrackList";
 import { Track, Artist } from "../types";
+import { getCoverUrl } from "../utils/coverUrl";
 
 interface AlbumDetails {
   id: number;
@@ -42,11 +43,6 @@ export default function AlbumView({ albumId, onBack, onPlayTrack, onArtistClick 
     }
   };
 
-  const getCoverUrl = (uri?: string) => {
-    if (!uri) return undefined;
-    return `https://${uri.replace("%%", "400x400")}`;
-  };
-
   if (loading) {
     return (
       <div className="flex items-center justify-center py-32">
@@ -73,7 +69,7 @@ export default function AlbumView({ albumId, onBack, onPlayTrack, onArtistClick 
     );
   }
 
-  const coverUrl = getCoverUrl(album.coverUri);
+  const coverUrl = getCoverUrl(album.coverUri, 400);
 
   return (
     <div className="space-y-6 select-none max-w-5xl">

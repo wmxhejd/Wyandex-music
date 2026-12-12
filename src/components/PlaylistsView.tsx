@@ -3,9 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { ListMusic, ArrowLeft } from "lucide-react";
 import TrackList from "./TrackList";
 import { Playlist, Track } from "../types";
+import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
 interface PlaylistsViewProps {
-  onPlayTrack: (track: Track, tracks?: Track[], sourceTitle?: string) => void;
+  onPlayTrack: (track: Track, tracks?: Track[], sourceTitle?: string, playlistKind?: number) => void;
 }
 
 export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
@@ -14,6 +15,7 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
   const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(null);
   const [playlistTracks, setPlaylistTracks] = useState<Track[]>([]);
   const [loadingTracks, setLoadingTracks] = useState(false);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     loadPlaylists();
@@ -21,10 +23,11 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
 
   const loadPlaylists = async () => {
     try {
+      setError("");
       const data = await invoke<Playlist[]>("get_playlists");
       setPlaylists(data);
     } catch (err) {
-      console.error("Failed to load playlists:", err);
+      setError(String(err));
     } finally {
       setLoading(false);
     }
@@ -33,11 +36,13 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
   const loadPlaylistTracks = async (playlist: Playlist) => {
     try {
       setLoadingTracks(true);
+      setError("");
       setSelectedPlaylist(playlist);
       const tracks = await invoke<Track[]>("get_playlist_tracks", { kind: playlist.kind });
       setPlaylistTracks(tracks);
     } catch (err) {
-      console.error("Failed to load playlist tracks:", err);
+      setError(String(err));
+      setPlaylistTracks([]);
     } finally {
       setLoadingTracks(false);
     }
@@ -55,8 +60,7 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
 
     if (!coverUri) return undefined;
 
-    const formatted = coverUri.replace("%%", "300x300");
-    return formatted.startsWith("http") ? formatted : `https://${formatted}`;
+    return coverUrlOf(coverUri, 300);
   };
 
   if (loading) {
@@ -94,11 +98,12 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
       <p className="text-xs sm:text-sm text-white/40 mt-0.5 sm:mt-1">
       {playlistTracks.length} треков
       </p>
+      {error && <p className="text-xs sm:text-sm text-red-400 mt-2 break-words">{error}</p>}
       </div>
 
       <TrackList
       tracks={playlistTracks}
-      onPlayTrack={(track, tracks) => onPlayTrack(track, tracks, selectedPlaylist.title)}
+      onPlayTrack={(track, tracks) => onPlayTrack(track, tracks, selectedPlaylist.title, selectedPlaylist.kind)}
       />
       </div>
     );
@@ -109,6 +114,7 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
     <div>
     <h1 className="text-2xl sm:text-4xl font-black text-white tracking-tight">Плейлисты</h1>
     <p className="text-xs sm:text-sm text-white/40 mt-0.5 sm:mt-1">{playlists.length} плейлистов</p>
+    {error && <p className="text-xs sm:text-sm text-red-400 mt-2 break-words">{error}</p>}
     </div>
 
     <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4.5">

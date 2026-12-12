@@ -1,14 +1,30 @@
 import { Play, Heart } from "lucide-react";
 import { Track } from "../types";
 import { useLikes } from "../context/LikesContext";
+import { highlightParts } from "../utils/trackSearch";
+import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
 interface TrackListProps {
   tracks: Track[];
   onPlayTrack: (track: Track, tracks?: Track[]) => void;
+  query?: string;
 }
 
-export default function TrackList({ tracks, onPlayTrack }: TrackListProps) {
+export default function TrackList({ tracks, onPlayTrack, query = "" }: TrackListProps) {
   const { isLiked, toggleLike } = useLikes();
+
+  const renderHighlighted = (text: string) => {
+    if (!query.trim()) return text;
+    return highlightParts(text, query).map((part, i) =>
+      part.match ? (
+        <mark key={i} className="bg-[#ffcc00]/25 text-[#ffcc00] rounded-[2px]">
+        {part.text}
+        </mark>
+      ) : (
+        <span key={i}>{part.text}</span>
+      )
+    );
+  };
 
   const formatDuration = (ms: number) => {
     const minutes = Math.floor(ms / 60000);
@@ -18,7 +34,7 @@ export default function TrackList({ tracks, onPlayTrack }: TrackListProps) {
 
   const getCoverUrl = (coverUri?: string) => {
     if (!coverUri) return undefined;
-    return `https://${coverUri.replace("%%", "150x150")}`;
+    return coverUrlOf(coverUri, 150);
   };
 
   return (
@@ -52,10 +68,10 @@ export default function TrackList({ tracks, onPlayTrack }: TrackListProps) {
 
         <div className="flex-1 min-w-0">
         <h3 className="text-xs sm:text-sm font-semibold text-white truncate group-hover:text-[#ffcc00] transition-colors">
-        {track.title}
+        {renderHighlighted(track.title)}
         </h3>
         <p className="text-[11px] sm:text-xs text-white/50 truncate mt-0.5">
-        {track.artists.map((a) => a.name).join(", ")}
+        {renderHighlighted(track.artists.map((a) => a.name).join(", "))}
         </p>
         </div>
 

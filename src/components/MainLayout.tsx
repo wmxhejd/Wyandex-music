@@ -15,12 +15,37 @@ import WindowControls from "./player/WindowControls";
 import AuraBackground from "./player/AuraBackground";
 import { useCoverColors } from "../hooks/useCoverColors";
 import { Track } from "../types";
+import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
+import { resolveDuration, isEventForTrack } from "../utils/playbackTime";
 
 interface MainLayoutProps {
   onLogout: () => void;
 }
 
 type View = "wave" | "liked" | "playlists" | "history" | "search" | "artist" | "album" | "settings";
+
+interface PlayContextMeta {
+  context: "radio" | "playlist" | "album" | "artist" | "search" | "other";
+  contextItem?: string | null;
+  playlistKind?: number;
+  from: string;
+}
+
+interface ActivePlaySession {
+  playId: string;
+  track: Track;
+  addTracksToPlayerTime: string;
+  contextMeta: PlayContextMeta;
+  startTimestamp: string | null;
+  maxPlayerStage: "prepare" | "play";
+  seek: boolean;
+  pause: boolean;
+  totalPlayedMs: number;
+  playingSinceMs: number | null;
+  partialSent: boolean;
+  nextPeriodicSec: number;
+  ended: boolean;
+}
 
 const VIEW_AURAS: Record<Exclude<View, "wave">, { c1: string; c2: string; c3: string }> = {
   liked: { c1: "#ff1744", c2: "#ff4081", c3: "#f50057" },
@@ -30,6 +55,18 @@ const VIEW_AURAS: Record<Exclude<View, "wave">, { c1: string; c2: string; c3: st
   settings: { c1: "#d500f9", c2: "#7c4dff", c3: "#651fff" },
   artist: { c1: "#651fff", c2: "#d500f9", c3: "#2979ff" },
   album: { c1: "#ff6d00", c2: "#ff9100", c3: "#ff1744" },
+};
+
+const RADIO_PLAY_CONTEXT: PlayContextMeta = {
+  context: "radio",
+  contextItem: "user:onyourwave",
+  from: "desktop-main_screen-radio-default",
+};
+
+const DEFAULT_PLAY_CONTEXT: PlayContextMeta = {
+  context: "other",
+  contextItem: null,
+  from: "desktop-main_screen-default",
 };
 
 export default function MainLayout({ onLogout }: MainLayoutProps) {
@@ -126,7 +163,13 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
   const [selectedAlbumId, setSelectedAlbumId] = useState<number | null>(null);
 
   const isDraggingVolRef = useRef(false);
-  const isFetchingWaveRef = useRef(false);
+  const waveFetchPromiseRef = useRef<Promise<void> | null>(null);
+  const playIntentRef = useRef(false);
+  const loadingTrackRef = useRef(false);
+  const trackRetryTrackIdRef = useRef<string | null>(null);
+  const consecutiveErrorsRef = useRef(0);
+  const playSessionRef = useRef<ActivePlaySession | null>(null);
+  const playContextRef = useRef<PlayContextMeta>(DEFAULT_PLAY_CONTEXT);
   const sessionSeenIdsRef = useRef<Set<string>>(new Set());
   const audioRef = useRef<HTMLAudioElement>(null);
   const [waveLoading, setWaveLoading] = useState(false);
@@ -147,9 +190,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
   repeatRef.current = repeat;
 
   const activeWaveTrack = currentTrack || waveQueue[0] || null;
-  const waveCoverUrl = activeWaveTrack?.coverUri
-  ? `https://${activeWaveTrack.coverUri.replace("%%", "600x600")}`
-  : undefined;
+  const waveCoverUrl = coverUrlOf(activeWaveTrack?.coverUri, 600);
   const waveTrackSeed = activeWaveTrack ? `${activeWaveTrack.title}-${activeWaveTrack.id}` : "wave";
   const waveCoverColors = useCoverColors(waveCoverUrl, waveTrackSeed);
 
@@ -171,22 +212,214 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
   const isWaveIdle = currentView === "wave" && !currentTrack && waveQueue.length === 0;
 
+  const getSessionPlayedSeconds = useCallback((session: ActivePlaySession) => {
+    const activeMs = session.playingSinceMs !== null ? Math.max(0, performance.now() - session.playingSinceMs) : 0;
+    return Math.round(((session.totalPlayedMs + activeMs) / 1000) * 1000) / 1000;
+  }, []);
+
+  const dispatchPlay = useCallback(
+    (
+      session: ActivePlaySession,
+      playType: "start" | "playing" | "end",
+      endPositionSeconds: number,
+      changeReason?: string
+    ) => {
+      const audioDur = audioRef.current && Number.isFinite(audioRef.current.duration) ? audioRef.current.duration : 0;
+      const trackLengthSeconds = session.track.durationMs > 0 ? session.track.durationMs / 1000 : audioDur;
+      const totalPlayedSeconds = playType === "start" ? 0 : getSessionPlayedSeconds(session);
+
+      invoke("send_play", {
+        event: {
+          playId: session.playId,
+          trackId: String(session.track.id),
+          albumId: session.track.albumId ?? null,
+          from: session.contextMeta.from,
+          context: session.contextMeta.context,
+          contextItem: session.contextMeta.contextItem ?? null,
+          playlistKind: session.contextMeta.playlistKind ?? null,
+          radioSessionId: null,
+          batchId: null,
+          playType,
+          totalPlayedSeconds,
+          endPositionSeconds: playType === "start" ? 0 : Math.max(0, endPositionSeconds),
+          trackLengthSeconds: Math.max(0, trackLengthSeconds),
+          addTracksToPlayerTime: session.addTracksToPlayerTime,
+          startTimestamp: session.startTimestamp,
+          maxPlayerStage: playType === "start" ? null : session.maxPlayerStage,
+          seek: session.seek,
+          pause: session.pause,
+          isRepeated: false,
+          changeReason: changeReason ?? null,
+          isLivePlayableIndex: session.contextMeta.context === "radio",
+        },
+      }).catch((err) => { console.error("send_play failed:", err); });
+    },
+    [getSessionPlayedSeconds]
+  );
+
+  const finishActivePlaySession = useCallback(
+    (changeReason: "finish" | "skip" | "dislike" | "back_skip" | "other_track", positionSec?: number) => {
+      const session = playSessionRef.current;
+      if (!session || session.ended) return;
+
+      session.ended = true;
+      if (session.playingSinceMs !== null) {
+        session.totalPlayedMs += Math.max(0, performance.now() - session.playingSinceMs);
+        session.playingSinceMs = null;
+      }
+
+      const endPos =
+        positionSec !== undefined
+          ? positionSec
+          : audioRef.current && Number.isFinite(audioRef.current.currentTime)
+          ? audioRef.current.currentTime
+          : 0;
+
+      dispatchPlay(session, "end", endPos, changeReason);
+    },
+    [dispatchPlay]
+  );
+
+  const startNewPlaySession = useCallback(
+    (track: Track, contextMeta: PlayContextMeta) => {
+      if (playSessionRef.current && !playSessionRef.current.ended) {
+        finishActivePlaySession("other_track");
+      }
+
+      const playId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+      const addTracksToPlayerTime = `${Math.random().toString().slice(2)}-${Math.ceil(Date.now() / 1000)}`;
+
+      const session: ActivePlaySession = {
+        playId,
+        track,
+        addTracksToPlayerTime,
+        contextMeta,
+        startTimestamp: null,
+        maxPlayerStage: "prepare",
+        seek: false,
+        pause: false,
+        totalPlayedMs: 0,
+        playingSinceMs: null,
+        partialSent: false,
+        nextPeriodicSec: 30,
+        ended: false,
+      };
+
+      playSessionRef.current = session;
+      dispatchPlay(session, "start", 0);
+    },
+    [dispatchPlay, finishActivePlaySession]
+  );
+
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
-    const handleTime = () => {
+    const handlePlaying = () => {
+      const activeTrack = currentTrackRef.current;
+      if (!activeTrack || !isEventForTrack(audio.dataset.trackId, activeTrack.id)) return;
+      delete audio.dataset.switching;
+      consecutiveErrorsRef.current = 0;
+      trackRetryTrackIdRef.current = null;
+      setIsPlaying(true);
+
+      const session = playSessionRef.current;
+      if (!session || session.ended || String(session.track.id) !== String(activeTrack.id)) return;
+
+      if (!session.startTimestamp) {
+        session.startTimestamp = new Date().toISOString();
+      }
+      session.maxPlayerStage = "play";
+      if (session.playingSinceMs === null) {
+        session.playingSinceMs = performance.now();
+      }
+    };
+
+    const handlePause = () => {
+      const activeTrack = currentTrackRef.current;
+      if (!activeTrack || !isEventForTrack(audio.dataset.trackId, activeTrack.id)) return;
+
+      const session = playSessionRef.current;
+      if (!session || session.ended || String(session.track.id) !== String(activeTrack.id)) return;
+
+      if (session.playingSinceMs !== null) {
+        session.totalPlayedMs += Math.max(0, performance.now() - session.playingSinceMs);
+        session.playingSinceMs = null;
+      }
+
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      if (!audio.ended && Math.abs(audio.currentTime - dur) > 0.2) {
+        session.pause = true;
+      }
+    };
+
+    const handleSeeked = () => {
+      const activeTrack = currentTrackRef.current;
+      if (!activeTrack || !isEventForTrack(audio.dataset.trackId, activeTrack.id)) return;
+
       setCurrentTime(audio.currentTime);
-      const d = audio.duration;
-      if (!isNaN(d) && d > 0) {
-        setDuration(d);
-      } else if (currentTrackRef.current) {
-        setDuration(currentTrackRef.current.durationMs / 1000);
+      setDuration(resolveDuration(audio.duration, activeTrack.durationMs));
+
+      const session = playSessionRef.current;
+      if (session && !session.ended && String(session.track.id) === String(activeTrack.id) && audio.currentTime > 0.5) {
+        session.seek = true;
+      }
+    };
+
+    const handleTime = () => {
+      const activeTrack = currentTrackRef.current;
+      if (!activeTrack) return;
+
+      if (!isEventForTrack(audio.dataset.trackId, activeTrack.id)) return;
+
+      setCurrentTime(audio.currentTime);
+      setDuration(resolveDuration(audio.duration, activeTrack.durationMs));
+
+      const session = playSessionRef.current;
+      if (!session || session.ended || String(session.track.id) !== String(activeTrack.id)) return;
+
+      if (!audio.paused && session.playingSinceMs === null) {
+        if (!session.startTimestamp) {
+          session.startTimestamp = new Date().toISOString();
+        }
+        session.maxPlayerStage = "play";
+        session.playingSinceMs = performance.now();
+      }
+
+      if (session.contextMeta.context === "fm_radio" as string) return;
+
+      const playedSec = getSessionPlayedSeconds(session);
+      const shouldPartial = !session.partialSent && playedSec >= 30.1;
+      const shouldPeriodic = playedSec >= session.nextPeriodicSec;
+
+      if (shouldPartial || shouldPeriodic) {
+        if (shouldPartial) {
+          session.partialSent = true;
+        }
+        if (shouldPeriodic) {
+          while (playedSec >= session.nextPeriodicSec) {
+            session.nextPeriodicSec += 30;
+          }
+        }
+        dispatchPlay(session, "playing", audio.currentTime, "in_progress");
       }
     };
 
     const handleEnd = () => {
+      const activeTrack = currentTrackRef.current;
+      if (!isEventForTrack(audio.dataset.trackId, activeTrack?.id)) return;
+
+      const endPos = Number.isFinite(audio.duration) ? audio.duration : audio.currentTime;
+      finishActivePlaySession("finish", endPos);
+
       if (repeatRef.current) {
+        if (activeTrack) {
+          startNewPlaySession(activeTrack, playContextRef.current);
+        }
         audio.currentTime = 0;
         audio.play().catch(() => {});
       } else {
@@ -202,49 +435,71 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       localStorage.setItem("wyandexmusic_volume", String(clampedVal));
     };
 
+    audio.addEventListener("playing", handlePlaying);
+    audio.addEventListener("pause", handlePause);
     audio.addEventListener("timeupdate", handleTime);
-    audio.addEventListener("seeked", handleTime);
+    audio.addEventListener("seeked", handleSeeked);
     audio.addEventListener("loadedmetadata", handleTime);
     audio.addEventListener("ended", handleEnd);
     audio.addEventListener("volumechange", handleVol);
 
     return () => {
+      audio.removeEventListener("playing", handlePlaying);
+      audio.removeEventListener("pause", handlePause);
       audio.removeEventListener("timeupdate", handleTime);
-      audio.removeEventListener("seeked", handleTime);
+      audio.removeEventListener("seeked", handleSeeked);
       audio.removeEventListener("loadedmetadata", handleTime);
       audio.removeEventListener("ended", handleEnd);
       audio.removeEventListener("volumechange", handleVol);
     };
-  }, []);
+  }, [dispatchPlay, finishActivePlaySession, getSessionPlayedSeconds, startNewPlaySession]);
 
   const replenishWaveQueue = useCallback(async (activeTrack?: Track) => {
-    if (isFetchingWaveRef.current) return;
-    isFetchingWaveRef.current = true;
+    if (waveFetchPromiseRef.current) {
+      return waveFetchPromiseRef.current;
+    }
 
-    try {
-      const trackId = activeTrack ? String(activeTrack.id) : (waveTrackRef.current ? String(waveTrackRef.current.id) : "");
-      const response = await invoke<any>("get_next_wave_tracks", {
-        recentTrackIds: trackId ? [trackId] : [],
-      });
+    const promise = (async () => {
+      try {
+        const trackId = activeTrack ? String(activeTrack.id) : (waveTrackRef.current ? String(waveTrackRef.current.id) : "");
+        let batch: Track[] = [];
+        try {
+          const response = await invoke<any>("get_next_wave_tracks", {
+            recentTrackIds: trackId ? [trackId] : [],
+          });
+          batch = response.sequence ? response.sequence.map((item: any) => item.track) : [];
+        } catch {
+          const restarted = await invoke<any>("start_wave_session");
+          batch = restarted.sequence ? restarted.sequence.map((item: any) => item.track) : [];
+        }
 
-      const batch = response.sequence ? response.sequence.map((item: any) => item.track) : [];
-      if (batch && batch.length > 0) {
-        const fresh = batch.filter((t: Track) => !sessionSeenIdsRef.current.has(String(t.id)));
-        fresh.forEach((t: Track) => sessionSeenIdsRef.current.add(String(t.id)));
+        if (batch.length > 0) {
+          if (sessionSeenIdsRef.current.size > 500) {
+            sessionSeenIdsRef.current.clear();
+          }
+          let fresh = batch.filter((t: Track) => !sessionSeenIdsRef.current.has(String(t.id)));
+          if (fresh.length === 0) {
+            sessionSeenIdsRef.current.clear();
+            fresh = batch.filter((t: Track) => !activeTrack || String(t.id) !== String(activeTrack.id));
+            if (fresh.length === 0) fresh = batch;
+          }
+          fresh.forEach((t: Track) => sessionSeenIdsRef.current.add(String(t.id)));
 
-        if (fresh.length > 0) {
           waveQueueRef.current = [...waveQueueRef.current, ...fresh];
           setWaveQueue([...waveQueueRef.current]);
           if (isWaveModeRef.current) {
             setQueue([...waveQueueRef.current]);
           }
         }
+      } catch (err) {
+        console.error(err);
+      } finally {
+        waveFetchPromiseRef.current = null;
       }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      isFetchingWaveRef.current = false;
-    }
+    })();
+
+    waveFetchPromiseRef.current = promise;
+    return promise;
   }, []);
 
   const recordTrackToHistory = (track: Track) => {
@@ -257,6 +512,68 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     } catch {}
   };
 
+  const handlePlayTrack = (
+    track: Track,
+    fromQueue?: Track[],
+    fromWave = false,
+    sourceTitle?: string | null,
+    forcedIndex?: number,
+    contextMeta?: PlayContextMeta
+  ) => {
+    if (!fromQueue) return;
+
+    const resolvedMeta = fromWave
+      ? RADIO_PLAY_CONTEXT
+      : (contextMeta || DEFAULT_PLAY_CONTEXT);
+    playContextRef.current = resolvedMeta;
+
+    const targetIndex = forcedIndex !== undefined
+      ? forcedIndex
+      : fromQueue.findIndex((t) => String(t.id) === String(track.id));
+
+    playIntentRef.current = true;
+    consecutiveErrorsRef.current = 0;
+    trackRetryTrackIdRef.current = null;
+    setCurrentTrack(track);
+    setIsPlaying(true);
+    setIsWaveMode(fromWave);
+    setCurrentTime(0);
+    setDuration(track.durationMs > 0 ? track.durationMs / 1000 : 0);
+    setQueue(fromQueue);
+    setQueueIndex(targetIndex !== -1 ? targetIndex : 0);
+    setPlaybackSourceTitle(fromWave ? null : (sourceTitle || null));
+
+    recordTrackToHistory(track);
+    startNewPlaySession(track, resolvedMeta);
+
+    if (fromWave) {
+      waveTrackRef.current = track;
+      waveIndexRef.current = targetIndex !== -1 ? targetIndex : 0;
+
+      invoke("send_rotor_feedback", {
+        eventType: "trackStarted",
+        trackId: String(track.id),
+        playedSeconds: 0.0,
+      }).catch((err) => { console.error("send_play failed:", err); });
+
+      const remaining = fromQueue.length - (waveIndexRef.current + 1);
+      if (remaining <= 5) {
+        replenishWaveQueue(track);
+      }
+    }
+
+    const q = localStorage.getItem("wyandexmusic_audio_quality") || "lossless";
+    const baseIdx = targetIndex !== -1 ? targetIndex : 0;
+    [fromQueue[baseIdx + 1], fromQueue[baseIdx + 2]].forEach((t) => {
+      if (!t) return;
+      if (t.coverUri) {
+        const img = new Image();
+        img.src = coverUrlOf(t.coverUri, 600) ?? "";
+      }
+      invoke("prefetch_track", { trackId: t.id, quality: q }).catch((err) => { console.error("send_play failed:", err); });
+    });
+  };
+
   const startWaveSession = useCallback(async () => {
     try {
       setWaveLoading(true);
@@ -266,8 +583,8 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       const sessionResponse = await invoke<any>("start_wave_session");
 
       const initialTracks = sessionResponse.sequence
-      ? sessionResponse.sequence.map((item: any) => item.track)
-      : [];
+        ? sessionResponse.sequence.map((item: any) => item.track)
+        : [];
 
       initialTracks.forEach((t: Track) => sessionSeenIdsRef.current.add(String(t.id)));
 
@@ -278,61 +595,16 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
       if (initialTracks.length > 0) {
         waveTrackRef.current = initialTracks[0];
-        handlePlayTrack(initialTracks[0], initialTracks, true, null, 0);
+        handlePlayTrack(initialTracks[0], initialTracks, true, null, 0, RADIO_PLAY_CONTEXT);
+        if (initialTracks[1]) {
+          invoke("prefetch_track", { trackId: initialTracks[1].id, quality: localStorage.getItem("wyandexmusic_audio_quality") || "lossless" }).catch((err) => { console.error("send_play failed:", err); });
+        }
       }
     } catch (err) {
       setWaveError("Не удалось запустить волну");
       setWaveLoading(false);
     }
   }, []);
-
-  const handlePlayTrack = (
-    track: Track,
-    fromQueue?: Track[],
-    fromWave = false,
-    sourceTitle?: string | null,
-    forcedIndex?: number
-  ) => {
-    if (!fromQueue) return;
-
-    const targetIndex = forcedIndex !== undefined
-    ? forcedIndex
-    : fromQueue.findIndex((t) => String(t.id) === String(track.id));
-
-    setCurrentTrack(track);
-    setIsPlaying(true);
-    setIsWaveMode(fromWave);
-    setQueue(fromQueue);
-    setQueueIndex(targetIndex !== -1 ? targetIndex : 0);
-    setPlaybackSourceTitle(fromWave ? null : (sourceTitle || null));
-
-    recordTrackToHistory(track);
-
-    if (fromWave) {
-      waveTrackRef.current = track;
-      waveIndexRef.current = targetIndex !== -1 ? targetIndex : 0;
-
-      invoke("send_rotor_feedback", {
-        eventType: "trackStarted",
-        trackId: String(track.id),
-             playedSeconds: 0.0,
-      }).catch(() => {});
-
-      const remaining = fromQueue.length - (waveIndexRef.current + 1);
-      if (remaining <= 5) {
-        replenishWaveQueue(track);
-      }
-    }
-
-    const nextTrack = fromQueue[(targetIndex !== -1 ? targetIndex : 0) + 1];
-    if (nextTrack) {
-      if (nextTrack.coverUri) {
-        const img = new Image();
-        img.src = `https://${nextTrack.coverUri.replace("%%", "600x600")}`;
-      }
-      invoke<string>("get_stream_url", { trackId: nextTrack.id }).catch(() => {});
-    }
-  };
 
   const handleDropToWave = () => {
     setPlaybackSourceTitle(null);
@@ -341,14 +613,36 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     startWaveSession();
   };
 
-  const handlePlayPause = () => {
-    if (!audioRef.current) return;
-    if (isPlaying) {
-      audioRef.current.pause();
-    } else {
-      audioRef.current.play().catch(() => {});
+  const handlePlayPause = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    if (loadingTrackRef.current) {
+      const next = !playIntentRef.current;
+      playIntentRef.current = next;
+      setIsPlaying(next);
+      return;
     }
-  };
+
+    if (!audio.paused && !audio.ended) {
+      playIntentRef.current = false;
+      setIsPlaying(false);
+      audio.pause();
+      return;
+    }
+
+    playIntentRef.current = true;
+    setIsPlaying(true);
+    if (!audio.currentSrc || audio.error || audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE || audio.readyState === 0) {
+      playerRef.current?.retryLoad(true);
+      return;
+    }
+    audio.play().catch((err) => {
+      if (err?.name !== "AbortError") {
+        playerRef.current?.retryLoad(true);
+      }
+    });
+  }, []);
 
   const handleNextTrack = useCallback(async (isManual = true) => {
     const currentQ = queueRef.current;
@@ -357,20 +651,23 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
     if (currentQ.length === 0) return;
 
-    if (isWaveModeRef.current && activeTrack) {
+    if (activeTrack) {
       const playedSeconds = audioRef.current ? audioRef.current.currentTime : 0;
-      invoke("send_rotor_feedback", {
-        eventType: isManual ? "skip" : "trackFinished",
-        trackId: String(activeTrack.id),
-             playedSeconds,
-      }).catch(() => {});
+      if (isWaveModeRef.current) {
+        invoke("send_rotor_feedback", {
+          eventType: isManual ? "skip" : "trackFinished",
+          trackId: String(activeTrack.id),
+          playedSeconds,
+        }).catch((err) => { console.error("send_play failed:", err); });
+      }
+      finishActivePlaySession(isManual ? "skip" : "finish", playedSeconds);
     }
 
     let nextIndex: number;
     if (shuffleRef.current && !isWaveModeRef.current) {
       const availableIndices = currentQ
-      .map((_, i) => i)
-      .filter((i) => i !== currentIdx);
+        .map((_, i) => i)
+        .filter((i) => i !== currentIdx);
 
       if (availableIndices.length > 0) {
         nextIndex = availableIndices[Math.floor(Math.random() * availableIndices.length)];
@@ -403,10 +700,17 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     const nextTrack = currentList[nextIndex];
     if (!nextTrack) return;
 
+    playIntentRef.current = true;
+    trackRetryTrackIdRef.current = null;
     setQueueIndex(nextIndex);
     setCurrentTrack(nextTrack);
     setIsPlaying(true);
+    setCurrentTime(0);
+    setDuration(nextTrack.durationMs > 0 ? nextTrack.durationMs / 1000 : 0);
     recordTrackToHistory(nextTrack);
+
+    const activeMeta = isWaveModeRef.current ? RADIO_PLAY_CONTEXT : playContextRef.current;
+    startNewPlaySession(nextTrack, activeMeta);
 
     if (isWaveModeRef.current) {
       waveIndexRef.current = nextIndex;
@@ -415,53 +719,74 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       invoke("send_rotor_feedback", {
         eventType: "trackStarted",
         trackId: String(nextTrack.id),
-             playedSeconds: 0.0,
-      }).catch(() => {});
+        playedSeconds: 0.0,
+      }).catch((err) => { console.error("send_play failed:", err); });
     }
 
-    const followingTrack = currentList[nextIndex + 1];
-    if (followingTrack) {
-      if (followingTrack.coverUri) {
+    const q = localStorage.getItem("wyandexmusic_audio_quality") || "lossless";
+    [currentList[nextIndex + 1], currentList[nextIndex + 2]].forEach((t) => {
+      if (!t) return;
+      if (t.coverUri) {
         const img = new Image();
-        img.src = `https://${followingTrack.coverUri.replace("%%", "600x600")}`;
+        img.src = coverUrlOf(t.coverUri, 600) ?? "";
       }
-      invoke<string>("get_stream_url", { trackId: followingTrack.id }).catch(() => {});
-    }
-  }, [replenishWaveQueue]);
+      invoke("prefetch_track", { trackId: t.id, quality: q }).catch((err) => { console.error("send_play failed:", err); });
+    });
+  }, [finishActivePlaySession, replenishWaveQueue, startNewPlaySession]);
 
   const handleDislikeTrack = useCallback(() => {
     const activeTrack = currentTrackRef.current;
-    if (isWaveModeRef.current && activeTrack) {
+    if (activeTrack) {
       const playedSeconds = audioRef.current ? audioRef.current.currentTime : 0;
-      invoke("send_rotor_feedback", {
-        eventType: "dislike",
-        trackId: String(activeTrack.id),
-             playedSeconds,
-      }).catch(() => {});
+      if (isWaveModeRef.current) {
+        invoke("send_rotor_feedback", {
+          eventType: "dislike",
+          trackId: String(activeTrack.id),
+          playedSeconds,
+        }).catch((err) => { console.error("send_play failed:", err); });
+      }
+      finishActivePlaySession("dislike", playedSeconds);
     }
     handleNextTrack(true);
-  }, [handleNextTrack]);
+  }, [finishActivePlaySession, handleNextTrack]);
 
   const handlePrevTrack = useCallback(() => {
     const currentQ = isWaveModeRef.current ? waveQueueRef.current : queueRef.current;
     const currentIdx = isWaveModeRef.current ? waveIndexRef.current : queueIndexRef.current;
 
     if (currentQ.length === 0) return;
+    if (isWaveModeRef.current && currentIdx === 0) {
+      if (audioRef.current && audioRef.current.currentTime > 3) {
+        audioRef.current.currentTime = 0;
+        setCurrentTime(0);
+      }
+      return;
+    }
+
+    finishActivePlaySession("back_skip", audioRef.current?.currentTime ?? 0);
 
     const prevIndex = currentIdx === 0 ? currentQ.length - 1 : currentIdx - 1;
     const prevTrack = currentQ[prevIndex];
     if (!prevTrack) return;
 
+    playIntentRef.current = true;
+    consecutiveErrorsRef.current = 0;
+    trackRetryTrackIdRef.current = null;
     setQueueIndex(prevIndex);
     setCurrentTrack(prevTrack);
     setIsPlaying(true);
+    setCurrentTime(0);
+    setDuration(prevTrack.durationMs > 0 ? prevTrack.durationMs / 1000 : 0);
     recordTrackToHistory(prevTrack);
+
+    const activeMeta = isWaveModeRef.current ? RADIO_PLAY_CONTEXT : playContextRef.current;
+    startNewPlaySession(prevTrack, activeMeta);
 
     if (isWaveModeRef.current) {
       waveIndexRef.current = prevIndex;
       waveTrackRef.current = prevTrack;
     }
-  }, []);
+  }, [finishActivePlaySession, startNewPlaySession]);
 
   const handleSeekSeconds = (secs: number) => {
     if (audioRef.current) {
@@ -482,13 +807,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
   useEffect(() => {
     const unlistenPlayPause = listen("tray-play-pause", () => {
-      if (audioRef.current) {
-        if (audioRef.current.paused) {
-          audioRef.current.play().catch(() => {});
-        } else {
-          audioRef.current.pause();
-        }
-      }
+      handlePlayPause();
     });
 
     const unlistenNext = listen("tray-next", () => {
@@ -504,7 +823,29 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       unlistenNext.then((fn) => fn());
       unlistenPrev.then((fn) => fn());
     };
-  }, [handleNextTrack, handlePrevTrack]);
+  }, [handlePlayPause, handleNextTrack, handlePrevTrack]);
+
+  const handleStreamError = useCallback(() => {
+    const active = currentTrackRef.current;
+    if (!active) {
+      playIntentRef.current = false;
+      setIsPlaying(false);
+      return;
+    }
+    const activeId = String(active.id);
+    if (trackRetryTrackIdRef.current !== activeId) {
+      trackRetryTrackIdRef.current = activeId;
+      playerRef.current?.retryLoad(playIntentRef.current);
+      return;
+    }
+    consecutiveErrorsRef.current += 1;
+    if (consecutiveErrorsRef.current < 3) {
+      handleNextTrack(false);
+    } else {
+      playIntentRef.current = false;
+      setIsPlaying(false);
+    }
+  }, [handleNextTrack]);
 
   const handleArtistClick = (artistId: number) => {
     setSelectedArtistId(artistId);
@@ -522,7 +863,24 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     ref={audioRef}
     id="main-audio"
     onPlay={() => setIsPlaying(true)}
-    onPause={() => setIsPlaying(false)}
+    onPause={() => {
+      const el = audioRef.current;
+      if (!el || el.ended || el.dataset.switching === "1") return;
+      if (!isEventForTrack(el.dataset.trackId, currentTrackRef.current?.id)) return;
+      if (el.readyState === 0 && el.networkState === HTMLMediaElement.NETWORK_LOADING) return;
+      setIsPlaying(false);
+    }}
+    onCanPlay={() => {
+      const el = audioRef.current;
+      if (el) delete el.dataset.switching;
+    }}
+    onError={() => {
+      const el = audioRef.current;
+      const active = currentTrackRef.current;
+      if (!el || !active || !isEventForTrack(el.dataset.trackId, active.id)) return;
+      delete el.dataset.switching;
+      handleStreamError();
+    }}
     />
 
     <AuraBackground
@@ -568,8 +926,9 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       shuffle={shuffle}
       sourceTitle={playbackSourceTitle}
       isWaveMode={isWaveMode}
+      canGoPrev={!isWaveMode || queueIndex > 0 || currentTime > 3}
       onDropToWave={handleDropToWave}
-      onPlayTrack={(track, tracks) => handlePlayTrack(track, tracks, isWaveMode, playbackSourceTitle)}
+      onPlayTrack={(track, tracks) => handlePlayTrack(track, tracks, isWaveMode, playbackSourceTitle, undefined, playContextRef.current)}
       onPlayPause={handlePlayPause}
       onNextTrack={handleNextTrack}
       onPrevTrack={handlePrevTrack}
@@ -590,17 +949,41 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     )}
     {currentView === "liked" && (
       <div className="p-4 sm:p-6 lg:p-8 pt-12 sm:pt-14">
-      <LikedTracksView onPlayTrack={(track, tracks) => handlePlayTrack(track, tracks, false, "Мне нравится")} />
+      <LikedTracksView
+      onPlayTrack={(track, tracks) =>
+        handlePlayTrack(track, tracks, false, "Мне нравится", undefined, {
+          context: "playlist",
+          playlistKind: 3,
+          from: "desktop-collection_track_list_screen-default",
+        })
+      }
+      />
       </div>
     )}
     {currentView === "playlists" && (
       <div className="p-4 sm:p-6 lg:p-8 pt-12 sm:pt-14">
-      <PlaylistsView onPlayTrack={(track, tracks, title) => handlePlayTrack(track, tracks, false, title)} />
+      <PlaylistsView
+      onPlayTrack={(track, tracks, title, kind) =>
+        handlePlayTrack(track, tracks, false, title, undefined, {
+          context: "playlist",
+          playlistKind: kind,
+          from: "desktop-playlist_screen-default",
+        })
+      }
+      />
       </div>
     )}
     {currentView === "history" && (
       <div className="p-4 sm:p-6 lg:p-8 pt-12 sm:pt-14">
-      <HistoryView onPlayTrack={(track, tracks, title) => handlePlayTrack(track, tracks, false, title || "История")} />
+      <HistoryView
+      onPlayTrack={(track, tracks, title) =>
+        handlePlayTrack(track, tracks, false, title || "История", undefined, {
+          context: "other",
+          contextItem: null,
+          from: "desktop-music_history_screen-default",
+        })
+      }
+      />
       </div>
     )}
     {currentView === "search" && (
@@ -608,7 +991,13 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       <SearchView
       query={searchQuery}
       onQueryChange={setSearchQuery}
-      onPlayTrack={(track, tracks) => handlePlayTrack(track, tracks, false, "Поиск")}
+      onPlayTrack={(track, tracks) =>
+        handlePlayTrack(track, tracks, false, "Поиск", undefined, {
+          context: "search",
+          contextItem: null,
+          from: "desktop-search_screen-default",
+        })
+      }
       onArtistClick={handleArtistClick}
       onAlbumClick={handleAlbumClick}
       />
@@ -619,7 +1008,13 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       <ArtistView
       artistId={selectedArtistId}
       onBack={() => setCurrentView("search")}
-      onPlayTrack={(track, tracks) => handlePlayTrack(track, tracks, false, "Исполнитель")}
+      onPlayTrack={(track, tracks) =>
+        handlePlayTrack(track, tracks, false, "Исполнитель", undefined, {
+          context: "artist",
+          contextItem: String(selectedArtistId),
+          from: "desktop-artist_screen-default",
+        })
+      }
       onAlbumClick={handleAlbumClick}
       />
       </div>
@@ -629,7 +1024,13 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       <AlbumView
       albumId={selectedAlbumId}
       onBack={() => setCurrentView("search")}
-      onPlayTrack={(track, tracks) => handlePlayTrack(track, tracks, false, "Альбом")}
+      onPlayTrack={(track, tracks) =>
+        handlePlayTrack(track, tracks, false, "Альбом", undefined, {
+          context: "album",
+          contextItem: String(selectedAlbumId),
+          from: "desktop-album_screen-default",
+        })
+      }
       onArtistClick={handleArtistClick}
       />
       </div>
@@ -647,7 +1048,11 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     ref={playerRef}
     track={currentTrack}
     isPlaying={isPlaying}
-    setIsPlaying={setIsPlaying}
+    currentTime={currentTime}
+    duration={duration}
+    volume={volume}
+    onVolumeChange={handleVolumeChange}
+    onPlayPause={handlePlayPause}
     onNextTrack={handleNextTrack}
     onPrevTrack={handlePrevTrack}
     shuffle={shuffle}
@@ -658,6 +1063,9 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     onArtistClick={handleArtistClick}
     hideBottomBar={currentView === "wave"}
     onExpandedChange={setIsPlayerExpanded}
+    playIntentRef={playIntentRef}
+    loadingTrackRef={loadingTrackRef}
+    onStreamError={handleStreamError}
     />
     </div>
     </div>

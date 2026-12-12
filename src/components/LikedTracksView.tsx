@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { Heart } from "lucide-react";
 import { Track } from "../types";
 import TrackList from "./TrackList";
+import TrackSearchField from "./TrackSearchField";
+import { filterTracks } from "../utils/trackSearch";
 import { useLikes } from "../context/LikesContext";
 
 interface LikedTracksViewProps {
@@ -12,6 +14,8 @@ interface LikedTracksViewProps {
 export default function LikedTracksView({ onPlayTrack }: LikedTracksViewProps) {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
   const { likedIds } = useLikes();
 
   useEffect(() => {
@@ -20,16 +24,18 @@ export default function LikedTracksView({ onPlayTrack }: LikedTracksViewProps) {
 
   const loadTracks = async () => {
     try {
+      setError("");
       const likedTracks = await invoke<Track[]>("get_liked_tracks");
       setTracks(likedTracks);
     } catch (err) {
-      console.error("Failed to load liked tracks:", err);
+      setError(String(err));
     } finally {
       setLoading(false);
     }
   };
 
   const likedTracks = tracks.filter((t) => likedIds.has(String(t.id)));
+  const visibleTracks = filterTracks(likedTracks, query);
 
   if (loading) {
     return (
@@ -53,7 +59,30 @@ export default function LikedTracksView({ onPlayTrack }: LikedTracksViewProps) {
     </div>
     </div>
 
-    <TrackList tracks={likedTracks} onPlayTrack={onPlayTrack} />
+    {likedTracks.length > 0 && (
+      <TrackSearchField
+      value={query}
+      onChange={setQuery}
+      resultCount={visibleTracks.length}
+      totalCount={likedTracks.length}
+      />
+    )}
+
+    {error && (
+      <p className="text-xs sm:text-sm text-red-400 break-words">{error}</p>
+    )}
+
+    {likedTracks.length === 0 ? (
+      <div className="text-center py-16 sm:py-24 text-white/30 text-xs sm:text-sm">
+        Здесь пока пусто. Поставьте лайк любому треку.
+      </div>
+    ) : visibleTracks.length === 0 ? (
+      <div className="text-center py-16 sm:py-24 text-white/30 text-xs sm:text-sm">
+        Ничего не найдено по запросу «{query}».
+      </div>
+    ) : (
+      <TrackList tracks={visibleTracks} onPlayTrack={onPlayTrack} query={query} />
+    )}
     </div>
   );
 }

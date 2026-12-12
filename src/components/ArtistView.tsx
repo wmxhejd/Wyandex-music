@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Music2, Disc3, ChevronRight } from "lucide-react";
 import TrackList from "./TrackList";
 import { Track } from "../types";
+import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
 interface ArtistViewProps {
   artistId: number;
@@ -42,23 +43,27 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onAlbumClick
   const [error, setError] = useState("");
 
   useEffect(() => {
-    loadArtistInfo();
+    let cancelled = false;
     setShowAllTracks(false);
     setAllTracks([]);
-  }, [artistId]);
+    setLoading(true);
+    setError("");
 
-  const loadArtistInfo = async () => {
-    try {
-      setLoading(true);
-      setError("");
-      const data = await invoke<ArtistInfo>("get_artist_info", { artistId: String(artistId) });
-      setInfo(data);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
+    invoke<ArtistInfo>("get_artist_info", { artistId: String(artistId) })
+      .then((data) => {
+        if (!cancelled) setInfo(data);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [artistId]);
 
   const handleToggleAllTracks = async () => {
     if (showAllTracks) {
@@ -85,12 +90,12 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onAlbumClick
 
   const getArtistCoverUrl = (uri?: string) => {
     if (!uri) return undefined;
-    return `https://${uri.replace("%%", "300x300")}`;
+    return coverUrlOf(uri, 300);
   };
 
   const getAlbumCoverUrl = (uri?: string) => {
     if (!uri) return undefined;
-    return `https://${uri.replace("%%", "200x200")}`;
+    return coverUrlOf(uri, 200);
   };
 
   if (loading) {

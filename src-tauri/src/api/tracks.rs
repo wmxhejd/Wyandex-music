@@ -20,7 +20,10 @@ impl YandexApiClient {
             .await
             .map_err(|e| format!("Failed to parse liked tracks: {}", e))?;
 
-        let track_ids: Vec<String> = wrapper.result.library.tracks
+        let track_ids: Vec<String> = wrapper
+            .result
+            .library
+            .tracks
             .into_iter()
             .map(|item| {
                 if let Some(album_id) = item.album_id {
@@ -47,7 +50,7 @@ impl YandexApiClient {
                 .await
                 .map_err(|e| format!("Failed to parse track metadata: {}", e))?;
 
-            all_tracks.extend(wrapper.result);
+            all_tracks.extend(wrapper.result.into_iter().map(|t| t.normalize_cover()));
         }
 
         Ok(all_tracks)

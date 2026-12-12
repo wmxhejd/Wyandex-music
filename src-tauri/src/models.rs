@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SearchAllResult {
@@ -10,6 +10,8 @@ pub struct SearchAllResult {
 pub struct YandexConfig {
     pub access_token: Option<String>,
     pub user_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -39,6 +41,14 @@ pub struct DownloadInfo {
     pub direct: Option<bool>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FileInfoResult {
+    pub urls: Vec<String>,
+    pub codec: String,
+    pub transport: String,
+    pub key: Option<String>,
+}
+
 fn deserialize_track_id<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -51,21 +61,64 @@ where
     }
 }
 
+fn deserialize_optional_track_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(serde_json::Value::String(s)) => Some(s),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TrackAlbumStub {
+    #[serde(default, deserialize_with = "deserialize_optional_track_id")]
+    pub id: Option<String>,
+    #[serde(rename = "coverUri")]
+    pub cover_uri: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Track {
     #[serde(deserialize_with = "deserialize_track_id")]
     pub id: String,
     pub title: String,
+    #[serde(default)]
     pub artists: Vec<Artist>,
-    #[serde(rename = "coverUri")]
+    #[serde(rename = "coverUri", default)]
     pub cover_uri: Option<String>,
-    #[serde(rename = "durationMs")]
+    #[serde(rename = "durationMs", default)]
     pub duration_ms: u64,
+    #[serde(
+        rename = "albumId",
+        default,
+        deserialize_with = "deserialize_optional_track_id"
+    )]
+    pub album_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub albums: Vec<TrackAlbumStub>,
+}
+
+impl Track {
+    pub fn normalize_cover(mut self) -> Self {
+        if self.cover_uri.is_none() {
+            self.cover_uri = self.albums.first().and_then(|a| a.cover_uri.clone());
+        }
+        if self.album_id.is_none() {
+            self.album_id = self.albums.first().and_then(|a| a.id.clone());
+        }
+        self
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Artist {
+    #[serde(default)]
     pub id: u64,
+    #[serde(default)]
     pub name: String,
     pub cover: Option<ArtistCover>,
 }
@@ -87,6 +140,7 @@ pub struct ArtistDetails {
     pub id: u64,
     pub name: String,
     pub cover: Option<ArtistCover>,
+    #[serde(default)]
     pub genres: Vec<String>,
 }
 
@@ -140,8 +194,13 @@ pub struct Library {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LikedTrackItem {
+    #[serde(deserialize_with = "deserialize_track_id")]
     pub id: String,
-    #[serde(rename = "albumId")]
+    #[serde(
+        rename = "albumId",
+        default,
+        deserialize_with = "deserialize_optional_track_id"
+    )]
     pub album_id: Option<String>,
 }
 

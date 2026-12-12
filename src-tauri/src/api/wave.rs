@@ -10,7 +10,12 @@ impl YandexApiClient {
             .await
             .map_err(|e| format!("Failed to parse wave tracks: {}", e))?;
 
-        Ok(wrapper.result.sequence.into_iter().map(|item| item.track).collect())
+        Ok(wrapper
+            .result
+            .sequence
+            .into_iter()
+            .map(|item| item.track.normalize_cover())
+            .collect())
     }
 
     pub async fn start_wave_session(&self) -> Result<RotorSessionResponse, String> {
@@ -20,11 +25,14 @@ impl YandexApiClient {
         };
 
         let response = self.post_json("/rotor/session/new", &request_body).await?;
-        let wrapper: YandexResponse<RotorSessionResponse> = response
+        let mut wrapper: YandexResponse<RotorSessionResponse> = response
             .json()
             .await
             .map_err(|e| format!("Failed to parse rotor session response: {}", e))?;
 
+        for item in &mut wrapper.result.sequence {
+            item.track = item.track.clone().normalize_cover();
+        }
         Ok(wrapper.result)
     }
 
@@ -33,11 +41,14 @@ impl YandexApiClient {
         let body = serde_json::json!({ "queue": recent_track_ids });
 
         let response = self.post_json(&url, &body).await?;
-        let wrapper: YandexResponse<RotorStationTracks> = response
+        let mut wrapper: YandexResponse<RotorStationTracks> = response
             .json()
             .await
             .map_err(|e| format!("Failed to parse next wave tracks: {}", e))?;
 
+        for item in &mut wrapper.result.sequence {
+            item.track = item.track.clone().normalize_cover();
+        }
         Ok(wrapper.result)
     }
 

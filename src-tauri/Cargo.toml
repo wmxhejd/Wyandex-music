@@ -1,6 +1,6 @@
 [package]
 name = "wyandexmusic"
-version = "0.2.0"
+version = "0.2.1"
 description = "Modern Yandex Music Desktop Client"
 authors = ["Wyandexmusic Team"]
 edition = "2021"

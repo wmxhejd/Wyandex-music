@@ -6,11 +6,16 @@ import { parseLrc } from "../utils/lrcParser";
 import ExpandedPlayer from "./player/ExpandedPlayer";
 import BottomBar from "./player/BottomBar";
 import { ProviderItem } from "./player/MoreMenu";
+import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
 interface PlayerProps {
   track: Track | null;
   isPlaying: boolean;
-  setIsPlaying: (playing: boolean) => void;
+  currentTime: number;
+  duration: number;
+  volume: number;
+  onVolumeChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onPlayPause: () => void;
   onNextTrack: (isManual?: boolean) => void;
   onPrevTrack: () => void;
   shuffle: boolean;
@@ -21,6 +26,9 @@ interface PlayerProps {
   onArtistClick?: (artistId: number) => void;
   hideBottomBar?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
+  playIntentRef: React.MutableRefObject<boolean>;
+  loadingTrackRef: React.MutableRefObject<boolean>;
+  onStreamError: () => void;
 }
 
 interface LyricsData {
@@ -32,18 +40,17 @@ interface LyricsData {
 export interface PlayerHandle {
   openLyrics: () => void;
   openExpanded: () => void;
+  retryLoad: (autoPlay?: boolean) => void;
 }
-
-interface CachedStream {
-  url: string;
-  expiresAt: number;
-}
-
-const urlCache = new Map<string, CachedStream>();
 
 const Player = forwardRef<PlayerHandle, PlayerProps>(({
   track,
   isPlaying,
+  currentTime,
+  duration,
+  volume,
+  onVolumeChange,
+  onPlayPause,
   onNextTrack,
   onPrevTrack,
   shuffle,
@@ -54,13 +61,10 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   onArtistClick,
   hideBottomBar = false,
   onExpandedChange,
+  playIntentRef,
+  loadingTrackRef,
+  onStreamError,
 }, ref) => {
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(() => {
-    const saved = localStorage.getItem("wyandexmusic_volume") || localStorage.getItem("yandexarbuz_volume");
-    return saved ? parseInt(saved, 10) : 80;
-  });
   const [loading, setLoading] = useState(true);
 
   const [isExpanded, setIsExpanded] = useState(false);
@@ -69,10 +73,12 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
   const [lyricsData, setLyricsData] = useState<LyricsData | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
-  const [selectedProvider, setSelectedProvider] = useState<string>("lrclib");
+  const [selectedProvider, setSelectedProvider] = useState<string>("yandex");
 
   const isDraggingRef = useRef(false);
   const activeRequestIdRef = useRef(0);
+  const streamNonceRef = useRef(0);
+  const switchingTimerRef = useRef<number | null>(null);
   const lyricsContainerRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
   const { isLiked, toggleLike } = useLikes();
@@ -83,6 +89,107 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     onExpandedChange?.(isExpanded);
   }, [isExpanded, onExpandedChange]);
 
+  const clearSwitchingFlag = useCallback((el: HTMLAudioElement | null) => {
+    if (switchingTimerRef.current !== null) {
+      window.clearTimeout(switchingTimerRef.current);
+      switchingTimerRef.current = null;
+    }
+    if (el) {
+      delete el.dataset.switching;
+    }
+  }, []);
+
+  const loadStreamUrl = useCallback(async (forceRefresh = false, forcePlay?: boolean) => {
+    if (!track) return;
+
+    if (forcePlay !== undefined) {
+      playIntentRef.current = forcePlay;
+    }
+    const currentRequestId = ++activeRequestIdRef.current;
+    loadingTrackRef.current = true;
+    setLoading(true);
+
+    const audio = audioRef.current;
+    if (audio) {
+      if (switchingTimerRef.current !== null) {
+        window.clearTimeout(switchingTimerRef.current);
+        switchingTimerRef.current = null;
+      }
+      audio.dataset.switching = "1";
+      audio.dataset.trackId = String(track.id);
+      if (!audio.paused) {
+        audio.pause();
+      }
+    }
+
+    const fetchUrl = async (refresh: boolean) => {
+      const quality = localStorage.getItem("wyandexmusic_audio_quality") || "lossless";
+      return invoke<string>("get_stream_url", {
+        trackId: track.id,
+        quality,
+        refresh,
+      });
+    };
+
+    try {
+      let baseUrl: string;
+      try {
+        baseUrl = await fetchUrl(forceRefresh);
+      } catch {
+        if (currentRequestId !== activeRequestIdRef.current) return;
+        await new Promise((r) => setTimeout(r, 350));
+        if (currentRequestId !== activeRequestIdRef.current) return;
+        baseUrl = await fetchUrl(true);
+      }
+
+      if (currentRequestId !== activeRequestIdRef.current) return;
+
+      const el = audioRef.current;
+      if (!el) return;
+
+      const streamUrl = `${baseUrl}&v=${++streamNonceRef.current}`;
+      el.volume = Math.pow(volume / 100, 3);
+      el.dataset.switching = "1";
+      el.dataset.trackId = String(track.id);
+      el.src = streamUrl;
+      el.load();
+
+      switchingTimerRef.current = window.setTimeout(() => {
+        if (el.dataset.trackId === String(track.id)) {
+          delete el.dataset.switching;
+        }
+        switchingTimerRef.current = null;
+      }, 400);
+
+      if (playIntentRef.current) {
+        el.play().catch((e) => {
+          if (e.name !== "AbortError" && currentRequestId === activeRequestIdRef.current) {
+            clearSwitchingFlag(el);
+            onStreamError();
+          }
+        });
+      } else {
+        clearSwitchingFlag(el);
+      }
+    } catch (err) {
+      console.error("Failed to load stream URL:", err);
+      const el = audioRef.current;
+      if (currentRequestId === activeRequestIdRef.current) {
+        clearSwitchingFlag(el);
+        if (el) {
+          el.removeAttribute("src");
+          el.load();
+        }
+        onStreamError();
+      }
+    } finally {
+      if (currentRequestId === activeRequestIdRef.current) {
+        loadingTrackRef.current = false;
+        setLoading(false);
+      }
+    }
+  }, [track?.id, audioRef, playIntentRef, loadingTrackRef, volume, clearSwitchingFlag, onStreamError]);
+
   useImperativeHandle(ref, () => ({
     openLyrics: () => {
       setIsExpanded(true);
@@ -92,7 +199,10 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       setIsExpanded(true);
       setShowLyricsColumn(false);
     },
-  }));
+    retryLoad: (autoPlay = true) => {
+      loadStreamUrl(true, autoPlay);
+    },
+  }), [loadStreamUrl]);
 
   const currentLyrics = useMemo(() => {
     if (!lyricsData) return { plainLyrics: null, syncedLyrics: null };
@@ -136,7 +246,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
     container.scrollTo({
       top: Math.max(0, targetTop),
-                       behavior: instant ? "auto" : "smooth",
+      behavior: instant ? "auto" : "smooth",
     });
   }, []);
 
@@ -156,7 +266,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
   useEffect(() => {
     if (!track) return;
-    loadStreamUrl();
+    loadStreamUrl(false);
   }, [track?.id]);
 
   useEffect(() => {
@@ -181,7 +291,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       if (!isCancelled) {
         setLyricsData(data);
 
-        const preferred = localStorage.getItem("wyandexmusic_preferred_lyrics_provider");
+        const preferred = localStorage.getItem("wyandexmusic_preferred_lyrics_provider") || "yandex";
         const preferredProv = data.providers?.find((p) => p.source === preferred);
         const syncedProv = data.providers?.find((p) => p.syncedLyrics);
         const chosen = (preferredProv?.syncedLyrics ? preferredProv : null) || syncedProv || preferredProv || data.providers?.[0];
@@ -214,52 +324,15 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setIsExpanded(false);
     };
-      if (isExpanded) window.addEventListener("keydown", handleKeyDown);
-      return () => window.removeEventListener("keydown", handleKeyDown);
+    if (isExpanded) window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isExpanded]);
-
-  useEffect(() => {
-    if (!track) return;
-
-    const audio = audioRef.current;
-    if (!audio) return;
-
-    const handleTimeUpdate = () => {
-      setCurrentTime(audio.currentTime);
-      const audioDuration = audio.duration;
-      setDuration(!isNaN(audioDuration) && audioDuration > 0
-      ? audioDuration
-      : track.durationMs / 1000
-      );
-    };
-
-    const handleAudioVolumeChange = () => {
-      if (!isDraggingRef.current) {
-        const linearVal = Math.round(Math.cbrt(audio.volume) * 100);
-        const clampedVal = Math.min(100, Math.max(0, linearVal));
-        setVolume(clampedVal);
-        localStorage.setItem("wyandexmusic_volume", String(clampedVal));
-      }
-    };
-
-    audio.addEventListener("timeupdate", handleTimeUpdate);
-    audio.addEventListener("seeked", handleTimeUpdate);
-    audio.addEventListener("loadedmetadata", handleTimeUpdate);
-    audio.addEventListener("volumechange", handleAudioVolumeChange);
-
-    return () => {
-      audio.removeEventListener("timeupdate", handleTimeUpdate);
-      audio.removeEventListener("seeked", handleTimeUpdate);
-      audio.removeEventListener("loadedmetadata", handleTimeUpdate);
-      audio.removeEventListener("volumechange", handleAudioVolumeChange);
-    };
-  }, [track?.id, track?.durationMs]);
 
   useEffect(() => {
     if (!("mediaSession" in navigator) || !track) return;
 
     const artistNames = track.artists?.map(a => a.name).join(", ") || "Неизвестный исполнитель";
-    const coverUrl = track.coverUri ? `https://${track.coverUri.replace("%%", "300x300")}` : "";
+    const coverUrl = coverUrlOf(track.coverUri, 300) ?? "";
 
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title,
@@ -269,31 +342,31 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     });
 
     navigator.mediaSession.setActionHandler("play", () => {
-      if (audioRef.current) audioRef.current.play().catch(() => {});
+      if (!isPlaying) onPlayPause();
     });
     navigator.mediaSession.setActionHandler("pause", () => {
-      if (audioRef.current) audioRef.current.pause();
+      if (isPlaying) onPlayPause();
     });
-      navigator.mediaSession.setActionHandler("nexttrack", () => {
-        onNextTrack(true);
-      });
-      navigator.mediaSession.setActionHandler("previoustrack", () => {
-        onPrevTrack();
-      });
-      navigator.mediaSession.setActionHandler("seekto", (details) => {
-        if (details.seekTime && audioRef.current) {
-          audioRef.current.currentTime = details.seekTime;
-        }
-      });
+    navigator.mediaSession.setActionHandler("nexttrack", () => {
+      onNextTrack(true);
+    });
+    navigator.mediaSession.setActionHandler("previoustrack", () => {
+      onPrevTrack();
+    });
+    navigator.mediaSession.setActionHandler("seekto", (details) => {
+      if (details.seekTime && audioRef.current) {
+        audioRef.current.currentTime = details.seekTime;
+      }
+    });
 
-      return () => {
-        navigator.mediaSession.setActionHandler("play", null);
-        navigator.mediaSession.setActionHandler("pause", null);
-        navigator.mediaSession.setActionHandler("nexttrack", null);
-        navigator.mediaSession.setActionHandler("previoustrack", null);
-        navigator.mediaSession.setActionHandler("seekto", null);
-      };
-  }, [track?.id, onNextTrack, onPrevTrack]);
+    return () => {
+      navigator.mediaSession.setActionHandler("play", null);
+      navigator.mediaSession.setActionHandler("pause", null);
+      navigator.mediaSession.setActionHandler("nexttrack", null);
+      navigator.mediaSession.setActionHandler("previoustrack", null);
+      navigator.mediaSession.setActionHandler("seekto", null);
+    };
+  }, [track?.id, isPlaying, onPlayPause, onNextTrack, onPrevTrack]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -307,71 +380,16 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     await toggleLike(track.id);
   };
 
-  const loadStreamUrl = async () => {
-    if (!track) return;
-
-    const currentRequestId = ++activeRequestIdRef.current;
-    setLoading(true);
-
-    try {
-      const cached = urlCache.get(track.id);
-      let url = "";
-
-      if (cached && cached.expiresAt > Date.now()) {
-        url = cached.url;
-      } else {
-        url = await invoke<string>("get_stream_url", { trackId: track.id });
-        urlCache.set(track.id, { url, expiresAt: Date.now() + 2 * 60 * 60 * 1000 });
-      }
-
-      if (currentRequestId !== activeRequestIdRef.current) return;
-
-      const audio = audioRef.current;
-      if (!audio) return;
-
-      audio.pause();
-      audio.src = url;
-      audio.currentTime = 0;
-      audio.volume = Math.pow(volume / 100, 3);
-      audio.load();
-
-      audio.play().catch((e) => {
-        if (e.name !== "AbortError") {
-          console.error("Playback error:", e);
-        }
-      });
-    } catch (err) {
-      console.error("Failed to load stream URL:", err);
-    } finally {
-      if (currentRequestId === activeRequestIdRef.current) {
-        setLoading(false);
-      }
-    }
-  };
-
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const time = parseFloat(e.target.value);
     if (audioRef.current) {
       audioRef.current.currentTime = time;
-      setCurrentTime(time);
     }
   };
 
   const handleLineClick = (time: number) => {
     if (audioRef.current) {
       audioRef.current.currentTime = time;
-      setCurrentTime(time);
-    }
-  };
-
-  const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = Number(e.target.value);
-    const norm = val / 100;
-    setVolume(val);
-    localStorage.setItem("wyandexmusic_volume", String(val));
-
-    if (audioRef.current) {
-      audioRef.current.volume = Math.pow(norm, 3);
     }
   };
 
@@ -385,7 +403,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
   const getCoverUrl = (coverUri?: string) => {
     if (!coverUri) return undefined;
-    return `https://${coverUri.replace("%%", "600x600")}`;
+    return coverUrlOf(coverUri, 600);
   };
 
   const coverUrl = track ? getCoverUrl(track.coverUri) : undefined;
@@ -418,7 +436,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       currentTime={currentTime}
       duration={duration}
       volume={volume}
-      onVolumeChange={handleVolumeChange}
+      onVolumeChange={onVolumeChange}
       isDraggingRef={isDraggingRef}
       showLyricsColumn={showLyricsColumn}
       lyricsMode={lyricsMode}
@@ -445,14 +463,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       }}
       onClose={() => setIsExpanded(false)}
       onPrev={handlePrevious}
-      onPlayPause={() => {
-        if (!audioRef.current) return;
-        if (isPlaying) {
-          audioRef.current.pause();
-        } else {
-          audioRef.current.play().catch(() => {});
-        }
-      }}
+      onPlayPause={onPlayPause}
       onNext={() => onNextTrack(true)}
       onLikeClick={handleLikeClick}
       onRepeatToggle={onRepeatToggle}
@@ -487,14 +498,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       onLikeClick={handleLikeClick}
       onShuffleToggle={onShuffleToggle}
       onPrev={handlePrevious}
-      onPlayPause={() => {
-        if (!audioRef.current) return;
-        if (isPlaying) {
-          audioRef.current.pause();
-        } else {
-          audioRef.current.play().catch(() => {});
-        }
-      }}
+      onPlayPause={onPlayPause}
       onNext={() => onNextTrack(true)}
       onRepeatToggle={onRepeatToggle}
       onSeek={handleSeek}
@@ -508,7 +512,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
         setShowLyricsColumn(true);
         setIsExpanded(true);
       }}
-      onVolumeChange={handleVolumeChange}
+      onVolumeChange={onVolumeChange}
       />
     )}
     </>

@@ -4,6 +4,7 @@ export interface Track {
   artists: Artist[];
   coverUri?: string;
   durationMs: number;
+  albumId?: string;
 }
 
 export interface Artist {

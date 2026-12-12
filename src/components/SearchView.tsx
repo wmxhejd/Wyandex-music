@@ -1,8 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, Music2, Disc3, X } from "lucide-react";
 import TrackList from "./TrackList";
 import { Track } from "../types";
+import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
 interface SearchViewProps {
   query: string;
@@ -38,47 +39,66 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [searchType, setSearchType] = useState<SearchType>("top");
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
-    if (query.trim()) {
-      searchContent();
-    } else {
+    requestIdRef.current += 1;
+  }, [query, searchType]);
+
+  useEffect(() => {
+    if (!query.trim()) {
       setTracks([]);
       setArtists([]);
       setAlbums([]);
+      setLoading(false);
+      return;
     }
+
+    const timer = setTimeout(() => {
+      searchContent();
+    }, 250);
+
+    return () => clearTimeout(timer);
   }, [query, searchType]);
 
   const searchContent = async () => {
+    const requestId = requestIdRef.current;
+    const isStale = () => requestId !== requestIdRef.current;
+
     try {
       setLoading(true);
       setError("");
 
       if (searchType === "top") {
         const results = await invoke<{ tracks: Track[]; artists: Artist[] }>("search_all", { query });
+        if (isStale()) return;
         setTracks(results.tracks || []);
         setArtists(results.artists || []);
         setAlbums([]);
       } else if (searchType === "track") {
         const trackResults = await invoke<Track[]>("search_tracks", { query, searchType: "track" });
+        if (isStale()) return;
         setTracks(trackResults);
         setArtists([]);
         setAlbums([]);
       } else if (searchType === "artist") {
         const results = await invoke<{ tracks: Track[]; artists: Artist[] }>("search_all", { query });
+        if (isStale()) return;
         setArtists(results.artists || []);
         setTracks(results.tracks?.slice(0, 10) || []);
         setAlbums([]);
       } else if (searchType === "album") {
         const albumResults = await invoke<SearchAlbum[]>("search_albums", { query });
+        if (isStale()) return;
         setAlbums(albumResults);
         setTracks([]);
         setArtists([]);
       }
     } catch (err) {
+      if (isStale()) return;
       setError(String(err));
     } finally {
-      setLoading(false);
+      if (!isStale()) setLoading(false);
     }
   };
 
@@ -92,12 +112,12 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
   const getArtistCoverUrl = (artist: Artist) => {
     const uri = artist.cover?.uri;
     if (!uri) return undefined;
-    return `https://${uri.replace("%%", "300x300")}`;
+    return coverUrlOf(uri, 300);
   };
 
   const getAlbumCoverUrl = (uri?: string) => {
     if (!uri) return undefined;
-    return `https://${uri.replace("%%", "300x300")}`;
+    return coverUrlOf(uri, 300);
   };
 
   return (

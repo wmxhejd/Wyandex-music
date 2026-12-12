@@ -41,8 +41,7 @@ export default function PlaybackControls({
 
     <button
     onClick={onPlayPause}
-    disabled={loading}
-    className="w-10 h-10 sm:w-12 sm:h-12 aspect-square rounded-full bg-white text-black flex items-center justify-center hover:scale-105 active:scale-95 transition-transform disabled:opacity-50 shrink-0"
+    className="w-10 h-10 sm:w-12 sm:h-12 aspect-square rounded-full bg-white text-black flex items-center justify-center hover:scale-105 active:scale-95 transition-transform shrink-0"
     >
     {loading ? (
       <div className="w-4 h-4 border-2 border-black border-t-transparent rounded-full animate-spin shrink-0" />

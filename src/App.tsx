@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import LoginScreen from "./components/LoginScreen";
 import MainLayout from "./components/MainLayout";
 import { LikesProvider } from "./context/LikesContext";
+import { applyFont, readFont, FONT_EVENT } from "./utils/fonts";
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -11,15 +12,24 @@ function App() {
   const resizeTimeoutRef = useRef<number | null>(null);
 
   useEffect(() => {
+    const syncFonts = () => {
+      applyFont(readFont());
+    };
+
+    syncFonts();
+    window.addEventListener(FONT_EVENT, syncFonts);
+
     const disableContextMenu = (e: MouseEvent) => e.preventDefault();
     window.addEventListener("contextmenu", disableContextMenu);
 
-    const blockTabKey = (e: KeyboardEvent) => {
-      if (e.key === "Tab") {
+    const blockSpaceScroll = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isRange = target?.tagName === "INPUT" && (target as HTMLInputElement).type === "range";
+      if (e.code === "Space" && !isRange && target?.tagName !== "BUTTON") {
         e.preventDefault();
       }
     };
-    window.addEventListener("keydown", blockTabKey, { capture: true });
+    window.addEventListener("keydown", blockSpaceScroll, { capture: true });
 
     const handleResize = () => {
       setIsResizing(true);
@@ -38,8 +48,9 @@ function App() {
     checkAuth();
 
     return () => {
+      window.removeEventListener(FONT_EVENT, syncFonts);
       window.removeEventListener("contextmenu", disableContextMenu);
-      window.removeEventListener("keydown", blockTabKey, { capture: true });
+      window.removeEventListener("keydown", blockSpaceScroll, { capture: true });
       window.removeEventListener("resize", handleResize);
       if (resizeTimeoutRef.current) {
         window.clearTimeout(resizeTimeoutRef.current);

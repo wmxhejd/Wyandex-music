@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
 interface LikesContextType {
@@ -12,6 +12,7 @@ const LikesContext = createContext<LikesContextType | null>(null);
 
 export function LikesProvider({ children }: { children: React.ReactNode }) {
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
+  const pendingIdsRef = useRef<Set<string>>(new Set());
 
   const loadLikedTracks = async () => {
     try {
@@ -32,6 +33,8 @@ export function LikesProvider({ children }: { children: React.ReactNode }) {
 
   const toggleLike = async (trackId: string): Promise<void> => {
     const id = String(trackId);
+    if (pendingIdsRef.current.has(id)) return;
+    pendingIdsRef.current.add(id);
     const wasLiked = likedIds.has(id);
 
     setLikedIds(prev => {
@@ -45,7 +48,16 @@ export function LikesProvider({ children }: { children: React.ReactNode }) {
     });
 
     try {
-      await invoke('toggle_like_track', { trackId: id });
+      const nowLiked = await invoke<boolean>('toggle_like_track', { trackId: id, liked: !wasLiked });
+      setLikedIds(prev => {
+        const next = new Set(prev);
+        if (nowLiked) {
+          next.add(id);
+        } else {
+          next.delete(id);
+        }
+        return next;
+      });
     } catch (err) {
       console.error('Failed to toggle like:', err);
       setLikedIds(prev => {
@@ -57,6 +69,8 @@ export function LikesProvider({ children }: { children: React.ReactNode }) {
         }
         return next;
       });
+    } finally {
+      pendingIdsRef.current.delete(id);
     }
   };
 

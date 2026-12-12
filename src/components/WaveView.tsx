@@ -3,6 +3,7 @@ import { Play, Pause, SkipBack, SkipForward, Heart, ThumbsDown, Disc3, Volume2, 
 import { Track } from "../types";
 import { useLikes } from "../context/LikesContext";
 import { formatTime } from "../utils/formatTime";
+import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
 interface WaveViewProps {
   queue: Track[];
@@ -15,6 +16,7 @@ interface WaveViewProps {
   shuffle: boolean;
   sourceTitle?: string | null;
   isWaveMode?: boolean;
+  canGoPrev?: boolean;
   onDropToWave?: () => void;
   onPlayTrack: (track: Track, tracks: Track[]) => void;
   onPlayPause: () => void;
@@ -46,6 +48,7 @@ export default function WaveView({
   shuffle,
   sourceTitle,
   isWaveMode = false,
+  canGoPrev = true,
   onDropToWave,
   onPlayTrack,
   onPlayPause,
@@ -93,9 +96,7 @@ export default function WaveView({
   const isWaveStarted = Boolean(activeTrack);
   const trackIsLiked = activeTrack ? isLiked(activeTrack.id) : false;
 
-  const coverUrl = activeTrack?.coverUri
-  ? `https://${activeTrack.coverUri.replace("%%", "600x600")}`
-  : undefined;
+  const coverUrl = coverUrlOf(activeTrack?.coverUri, 600);
 
   const artistName = isWaveStarted ? (activeTrack?.artists?.map((a) => a.name).join(", ") || "Моя волна") : "Моя волна";
   const trackTitle = isWaveStarted ? (activeTrack?.title || "Моя волна") : "Нажмите Play для старта";
@@ -150,13 +151,7 @@ export default function WaveView({
 
   const progressPercent = isWaveStarted && effectiveDuration > 0 ? (currentTime / effectiveDuration) * 100 : 0;
 
-  if (isLoading && isWaveStarted) {
-    return (
-      <div className="flex items-center justify-center h-full">
-      <div className="w-10 h-10 border-4 border-[#ffcc00] border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
-  }
+
 
   if (error && isWaveStarted) {
     return (
@@ -394,7 +389,7 @@ export default function WaveView({
 
     <div className="flex items-center justify-center space-x-5">
     <button
-    disabled={!isWaveStarted}
+    disabled={!isWaveStarted || !canGoPrev}
     onClick={onPrevTrack}
     className="w-11 h-11 sm:w-13 sm:h-13 aspect-square rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-30 disabled:hover:bg-white/10 text-white transition-all hover:scale-105 border border-white/15 backdrop-blur-xl flex items-center justify-center flex-shrink-0 outline-none"
     >
@@ -405,7 +400,9 @@ export default function WaveView({
     onClick={handleMainPlayClick}
     className="w-14 h-14 sm:w-18 sm:h-18 aspect-square rounded-full bg-[#ffcc00] hover:scale-105 active:scale-95 text-black shadow-[0_0_25px_rgba(255,204,0,0.35)] transition-all flex items-center justify-center flex-shrink-0 outline-none"
     >
-    {isPlaying ? (
+    {isLoading && !activeTrack ? (
+      <div className="w-6 h-6 sm:w-7 sm:h-7 border-3 border-black border-t-transparent rounded-full animate-spin" />
+    ) : isPlaying ? (
       <Pause className="w-7 h-7 sm:w-9 sm:h-9 aspect-square shrink-0" fill="currentColor" />
     ) : (
       <Play className="w-7 h-7 sm:w-9 sm:h-9 aspect-square shrink-0 translate-x-0.5" fill="currentColor" />

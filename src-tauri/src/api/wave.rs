@@ -18,9 +18,13 @@ impl YandexApiClient {
             .collect())
     }
 
-    pub async fn start_wave_session(&self) -> Result<RotorSessionResponse, String> {
+    pub async fn start_wave_session(&self, seeds: Option<Vec<String>>) -> Result<RotorSessionResponse, String> {
+        let resolved_seeds = match seeds {
+            Some(list) if !list.is_empty() => list,
+            _ => vec!["user:onyourwave".to_string()],
+        };
         let request_body = RotorSessionNewRequest {
-            seeds: vec!["user:onyourwave".to_string()],
+            seeds: resolved_seeds,
             include_tracks_in_response: true,
         };
 

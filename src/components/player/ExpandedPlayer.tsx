@@ -47,6 +47,7 @@ interface ExpandedPlayerProps {
   onArtistClick?: () => void;
   onSeek: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onLineClick: (time: number) => void;
+  onTrackContextMenu?: (e: React.MouseEvent) => void;
 }
 
 export default function ExpandedPlayer({
@@ -86,6 +87,7 @@ export default function ExpandedPlayer({
   onArtistClick,
   onSeek,
   onLineClick,
+  onTrackContextMenu,
 }: ExpandedPlayerProps) {
   const colors = useCoverColors(coverUrl, `${title}-${artistNames}`);
 
@@ -112,6 +114,12 @@ export default function ExpandedPlayer({
   const [animSpeed, setAnimSpeed] = useState<number>(() => {
     const saved = localStorage.getItem("wyandexmusic_aura_anim_speed");
     return saved !== null ? parseFloat(saved) : 1.0;
+  });
+
+  const [coverBrightness, setCoverBrightness] = useState<number>(() => {
+    const saved = localStorage.getItem("wyandexmusic_cover_brightness");
+    const parsed = saved !== null ? parseInt(saved, 10) : NaN;
+    return Number.isFinite(parsed) ? parsed : 100;
   });
 
   const [tabGlowConfigs, setTabGlowConfigs] = useState<Record<string, any>>(() => {
@@ -144,8 +152,20 @@ export default function ExpandedPlayer({
       }
     };
 
+    const updateCover = () => {
+      const saved = localStorage.getItem("wyandexmusic_cover_brightness");
+      if (saved !== null) {
+        const parsed = parseInt(saved, 10);
+        if (Number.isFinite(parsed)) setCoverBrightness(parsed);
+      }
+    };
+
     window.addEventListener("aura-settings-updated", update);
-    return () => window.removeEventListener("aura-settings-updated", update);
+    window.addEventListener("cover-settings-updated", updateCover);
+    return () => {
+      window.removeEventListener("aura-settings-updated", update);
+      window.removeEventListener("cover-settings-updated", updateCover);
+    };
   }, []);
 
   const expandedCfg = tabGlowConfigs["expanded"];
@@ -181,10 +201,10 @@ export default function ExpandedPlayer({
     </div>
 
     <div className="flex-1 flex flex-row items-center justify-center px-4 sm:px-8 pb-4 overflow-hidden relative z-10 min-h-0 w-full h-full">
-    <div className={`h-full ${showLyricsColumn ? "w-5/12 max-w-sm sm:max-w-md lg:max-w-lg" : "w-full max-w-md lg:max-w-xl"} shrink-0 flex flex-col items-center justify-center p-2 sm:p-5 text-center select-none transition-all duration-300 ease-out min-h-0 overflow-hidden`}>
+    <div className={`h-full ${showLyricsColumn ? "w-5/12 max-w-sm sm:max-w-md lg:max-w-lg" : "w-full max-w-md lg:max-w-xl"} shrink-0 flex flex-col items-center justify-center p-2 sm:p-5 text-center select-none min-h-0 overflow-hidden`}>
     <div className="relative group mb-3.5 sm:mb-5 rounded-2xl sm:rounded-3xl overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.8)] border border-white/10 flex-shrink aspect-square w-[15rem] h-[15rem] sm:w-[19rem] sm:h-[19rem] md:w-[23rem] md:h-[23rem] max-w-[80vw] max-h-[39vh]">
     {coverUrl ? (
-      <img src={coverUrl} alt={title} className="w-full h-full object-cover" />
+      <img src={coverUrl} alt={title} className="w-full h-full object-cover transition-[filter] duration-300" style={{ filter: `brightness(${coverBrightness}%)` }} />
     ) : (
       <div className="w-full h-full bg-gradient-to-br from-primary/30 to-cyber-purple/30" />
     )}
@@ -214,7 +234,7 @@ export default function ExpandedPlayer({
     />
     </div>
 
-    <h1 className="text-base sm:text-xl md:text-2xl font-extrabold text-white mb-0.5 max-w-full truncate shrink-0 px-2">
+    <h1 onContextMenu={onTrackContextMenu} className="text-base sm:text-xl md:text-2xl font-extrabold text-white leading-normal py-0.5 mb-0.5 max-w-full truncate shrink-0 px-2">
     {title}
     </h1>
     <p
@@ -239,13 +259,10 @@ export default function ExpandedPlayer({
     </div>
     </div>
 
+    {showLyricsColumn && (
     <div
     ref={lyricsContainerRef}
-    className={`h-full flex flex-col items-center justify-start text-center relative transition-all duration-300 ease-out overflow-hidden min-h-0 ${
-      showLyricsColumn
-      ? "flex-1 w-7/12 opacity-100 px-6 sm:px-12 py-4 overflow-y-auto"
-      : "w-0 opacity-0 p-0 pointer-events-none"
-    }`}
+    className="h-full flex-1 w-7/12 px-6 sm:px-12 py-4 overflow-y-auto flex flex-col items-center justify-start text-center relative min-h-0 animate-in fade-in duration-150"
     >
     {lyricsLoading ? (
       <div className="m-auto flex flex-col items-center justify-center space-y-3">
@@ -285,6 +302,7 @@ export default function ExpandedPlayer({
       </div>
     )}
     </div>
+    )}
     </div>
     </div>
   );

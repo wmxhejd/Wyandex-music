@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, forwardRef, useImperativeHandle, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useMemo, forwardRef, useImperativeHandle, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Track } from "../types";
 import { useLikes } from "../context/LikesContext";
@@ -28,6 +28,10 @@ interface PlayerProps {
   onExpandedChange?: (expanded: boolean) => void;
   playIntentRef: React.MutableRefObject<boolean>;
   loadingTrackRef: React.MutableRefObject<boolean>;
+  isDraggingVolRef: React.MutableRefObject<boolean>;
+  onSeekSeconds?: (secs: number) => void;
+  onOpenQueue?: () => void;
+  onTrackContextMenu?: (e: React.MouseEvent) => void;
   onStreamError: () => void;
 }
 
@@ -40,6 +44,7 @@ interface LyricsData {
 export interface PlayerHandle {
   openLyrics: () => void;
   openExpanded: () => void;
+  closeExpanded: () => void;
   retryLoad: (autoPlay?: boolean) => void;
 }
 
@@ -63,6 +68,10 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   onExpandedChange,
   playIntentRef,
   loadingTrackRef,
+  isDraggingVolRef,
+  onSeekSeconds,
+  onOpenQueue,
+  onTrackContextMenu,
   onStreamError,
 }, ref) => {
   const [loading, setLoading] = useState(true);
@@ -75,7 +84,14 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<string>("yandex");
 
-  const isDraggingRef = useRef(false);
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+  const onPlayPauseRef = useRef(onPlayPause);
+  onPlayPauseRef.current = onPlayPause;
+  const onNextTrackRef = useRef(onNextTrack);
+  onNextTrackRef.current = onNextTrack;
+  const onPrevTrackRef = useRef(onPrevTrack);
+  onPrevTrackRef.current = onPrevTrack;
   const activeRequestIdRef = useRef(0);
   const streamNonceRef = useRef(0);
   const switchingTimerRef = useRef<number | null>(null);
@@ -116,7 +132,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
         switchingTimerRef.current = null;
       }
       audio.dataset.switching = "1";
-      audio.dataset.trackId = String(track.id);
+      delete audio.dataset.trackId;
       if (!audio.paused) {
         audio.pause();
       }
@@ -148,7 +164,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       if (!el) return;
 
       const streamUrl = `${baseUrl}&v=${++streamNonceRef.current}`;
-      el.volume = Math.pow(volume / 100, 3);
+      el.volume = Math.pow(volumeRef.current / 100, 3);
       el.dataset.switching = "1";
       el.dataset.trackId = String(track.id);
       el.src = streamUrl;
@@ -188,7 +204,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
         setLoading(false);
       }
     }
-  }, [track?.id, audioRef, playIntentRef, loadingTrackRef, volume, clearSwitchingFlag, onStreamError]);
+  }, [track?.id, audioRef, playIntentRef, loadingTrackRef, clearSwitchingFlag, onStreamError]);
 
   useImperativeHandle(ref, () => ({
     openLyrics: () => {
@@ -198,6 +214,9 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     openExpanded: () => {
       setIsExpanded(true);
       setShowLyricsColumn(false);
+    },
+    closeExpanded: () => {
+      setIsExpanded(false);
     },
     retryLoad: (autoPlay = true) => {
       loadStreamUrl(true, autoPlay);
@@ -232,10 +251,22 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     return idx;
   }, [parsedLyrics, currentTime]);
 
+  const prevLyricsOpenRef = useRef(false);
+  const prevLyricsTrackIdRef = useRef<string | null>(null);
+  const prevLyricsLoadingRef = useRef(false);
+
   const scrollToActiveLine = useCallback((instant = false) => {
     const container = lyricsContainerRef.current;
+    if (!container) return;
+
     const activeEl = activeLineRef.current;
-    if (!container || !activeEl) return;
+    if (!activeEl) {
+      container.scrollTo({
+        top: 0,
+        behavior: instant ? "auto" : "smooth",
+      });
+      return;
+    }
 
     const containerRect = container.getBoundingClientRect();
     const activeRect = activeEl.getBoundingClientRect();
@@ -250,19 +281,26 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     });
   }, []);
 
-  useEffect(() => {
-    if (!isExpanded || !showLyricsColumn || lyricsMode !== "karaoke" || lyricsLoading) return;
+  useLayoutEffect(() => {
+    const isOpen = isExpanded && showLyricsColumn;
+    const trackIdStr = track ? String(track.id) : null;
+    const trackChanged = prevLyricsTrackIdRef.current !== trackIdStr;
+    const justOpened = isOpen && !prevLyricsOpenRef.current;
+    const finishedLoading = prevLyricsLoadingRef.current && !lyricsLoading;
 
-    scrollToActiveLine(false);
+    if (trackChanged && lyricsContainerRef.current) {
+      lyricsContainerRef.current.scrollTop = 0;
+    }
 
-    const t1 = setTimeout(() => scrollToActiveLine(true), 60);
-    const t2 = setTimeout(() => scrollToActiveLine(false), 220);
+    if (isOpen && lyricsMode === "karaoke" && !lyricsLoading) {
+      const shouldSnap = justOpened || trackChanged || finishedLoading;
+      scrollToActiveLine(shouldSnap);
+    }
 
-    return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
-    };
-  }, [currentLineIndex, isExpanded, showLyricsColumn, lyricsMode, lyricsLoading, parsedLyrics.length, scrollToActiveLine]);
+    prevLyricsOpenRef.current = isOpen;
+    prevLyricsTrackIdRef.current = trackIdStr;
+    prevLyricsLoadingRef.current = lyricsLoading;
+  }, [track?.id, currentLineIndex, isExpanded, showLyricsColumn, lyricsMode, lyricsLoading, parsedLyrics.length, scrollToActiveLine]);
 
   useEffect(() => {
     if (!track) return;
@@ -342,19 +380,19 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     });
 
     navigator.mediaSession.setActionHandler("play", () => {
-      if (!isPlaying) onPlayPause();
+      if (audioRef.current?.paused) onPlayPauseRef.current();
     });
     navigator.mediaSession.setActionHandler("pause", () => {
-      if (isPlaying) onPlayPause();
+      if (audioRef.current && !audioRef.current.paused) onPlayPauseRef.current();
     });
     navigator.mediaSession.setActionHandler("nexttrack", () => {
-      onNextTrack(true);
+      onNextTrackRef.current(true);
     });
     navigator.mediaSession.setActionHandler("previoustrack", () => {
-      onPrevTrack();
+      onPrevTrackRef.current();
     });
     navigator.mediaSession.setActionHandler("seekto", (details) => {
-      if (details.seekTime && audioRef.current) {
+      if (details.seekTime !== undefined && audioRef.current) {
         audioRef.current.currentTime = details.seekTime;
       }
     });
@@ -366,7 +404,12 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       navigator.mediaSession.setActionHandler("previoustrack", null);
       navigator.mediaSession.setActionHandler("seekto", null);
     };
-  }, [track?.id, isPlaying, onPlayPause, onNextTrack, onPrevTrack]);
+  }, [track?.id, audioRef]);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator) || !track) return;
+    navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+  }, [isPlaying, track?.id]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -382,23 +425,23 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const time = parseFloat(e.target.value);
-    if (audioRef.current) {
+    if (onSeekSeconds) {
+      onSeekSeconds(time);
+    } else if (audioRef.current) {
       audioRef.current.currentTime = time;
     }
   };
 
   const handleLineClick = (time: number) => {
-    if (audioRef.current) {
+    if (onSeekSeconds) {
+      onSeekSeconds(time);
+    } else if (audioRef.current) {
       audioRef.current.currentTime = time;
     }
   };
 
   const handlePrevious = () => {
-    if (audioRef.current && audioRef.current.currentTime > 3) {
-      audioRef.current.currentTime = 0;
-    } else {
-      onPrevTrack();
-    }
+    onPrevTrack();
   };
 
   const getCoverUrl = (coverUri?: string) => {
@@ -437,7 +480,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       duration={duration}
       volume={volume}
       onVolumeChange={onVolumeChange}
-      isDraggingRef={isDraggingRef}
+      isDraggingRef={isDraggingVolRef}
       showLyricsColumn={showLyricsColumn}
       lyricsMode={lyricsMode}
       setLyricsMode={setLyricsMode}
@@ -471,6 +514,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       onArtistClick={handleArtistClickAction}
       onSeek={handleSeek}
       onLineClick={handleLineClick}
+      onTrackContextMenu={onTrackContextMenu}
       />
     )}
 
@@ -489,7 +533,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       volume={volume}
       hasPlain={hasPlain}
       hasSynced={hasSynced}
-      isDraggingRef={isDraggingRef}
+      isDraggingRef={isDraggingVolRef}
       onExpand={() => {
         setIsExpanded(true);
         setShowLyricsColumn(false);
@@ -513,6 +557,8 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
         setIsExpanded(true);
       }}
       onVolumeChange={onVolumeChange}
+      onOpenQueue={onOpenQueue}
+      onTrackContextMenu={onTrackContextMenu}
       />
     )}
     </>

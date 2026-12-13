@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Play, Pause, SkipBack, SkipForward, Heart, ThumbsDown, Disc3, Volume2, MoreHorizontal, User, Repeat, Shuffle, FileText, Check, Copy, X } from "lucide-react";
+import { Play, Pause, SkipBack, SkipForward, Heart, ThumbsDown, Disc3, Volume2, MoreHorizontal, User, Repeat, Shuffle, FileText, Check, Copy, X, ListMusic } from "lucide-react";
 import { Track } from "../types";
 import { useLikes } from "../context/LikesContext";
 import { formatTime } from "../utils/formatTime";
@@ -29,6 +29,8 @@ interface WaveViewProps {
   onRepeatToggle: () => void;
   onShuffleToggle: () => void;
   onOpenLyrics: () => void;
+  onOpenQueue?: () => void;
+  onTrackContextMenu?: (e: React.MouseEvent) => void;
   onOpenExpanded: () => void;
   isLoading: boolean;
   error: string;
@@ -61,6 +63,8 @@ export default function WaveView({
   onRepeatToggle,
   onShuffleToggle,
   onOpenLyrics,
+  onOpenQueue,
+  onTrackContextMenu,
   onOpenExpanded,
   isLoading,
   error,
@@ -88,6 +92,8 @@ export default function WaveView({
   }, []);
 
   const isScrubbingRef = useRef(false);
+  const isVolDraggingRef = useRef(false);
+  const menuRef = useRef<HTMLDivElement>(null);
   const capsuleRef = useRef<HTMLDivElement>(null);
   const textContainerRef = useRef<HTMLDivElement>(null);
   const textSpanRef = useRef<HTMLSpanElement>(null);
@@ -104,11 +110,46 @@ export default function WaveView({
   const effectiveDuration = duration > 0 ? duration : (activeTrack?.durationMs ? activeTrack.durationMs / 1000 : 0);
 
   useEffect(() => {
-    if (textContainerRef.current && textSpanRef.current) {
-      const diff = textSpanRef.current.scrollWidth - textContainerRef.current.clientWidth;
-      setOverflowOffset(diff > 6 ? diff + 12 : 0);
+    const measure = () => {
+      if (textContainerRef.current && textSpanRef.current) {
+        const diff = textSpanRef.current.scrollWidth - textContainerRef.current.clientWidth;
+        setOverflowOffset(diff > 4 ? diff + 12 : 0);
+      }
+    };
+    const raf = requestAnimationFrame(measure);
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(measure).catch(() => {});
     }
+    let ro: ResizeObserver | null = null;
+    if (textContainerRef.current && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(measure);
+      ro.observe(textContainerRef.current);
+    }
+    window.addEventListener("resize", measure);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
   }, [trackTitle]);
+
+  useEffect(() => {
+    if (!showMenu) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setShowMenu(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowMenu(false);
+    };
+    window.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleEsc);
+    return () => {
+      window.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleEsc);
+    };
+  }, [showMenu]);
 
   const updateSeekFromEvent = (clientX: number) => {
     if (!capsuleRef.current || !effectiveDuration || !isWaveStarted) return;
@@ -169,14 +210,25 @@ export default function WaveView({
     );
   }
 
+  const handleVolDragStart = () => {
+    isVolDraggingRef.current = true;
+    onIsDraggingVol(true);
+    const finish = () => {
+      if (isVolDraggingRef.current) {
+        isVolDraggingRef.current = false;
+        onIsDraggingVol(false);
+      }
+      window.removeEventListener("mouseup", finish);
+      window.removeEventListener("touchend", finish);
+    };
+    window.addEventListener("mouseup", finish);
+    window.addEventListener("touchend", finish);
+  };
+
   const handleMainPlayClick = () => {
-    if (!isWaveMode) {
-      onStartWaveSession?.();
-      return;
-    }
     if (currentTrack) {
       onPlayPause();
-    } else if (activeTrack) {
+    } else if (isWaveMode && activeTrack) {
       onPlayTrack(activeTrack, queue);
     } else {
       onStartWaveSession?.();
@@ -210,7 +262,7 @@ export default function WaveView({
     <h1
     key={activeTrack?.id || "empty-artist"}
     onClick={() => isWaveStarted && activeTrack?.artists?.[0]?.id && onArtistClick && onArtistClick(activeTrack.artists[0].id)}
-    className={`text-2xl sm:text-4xl md:text-5xl font-black text-white tracking-tight leading-tight truncate ${
+    className={`text-2xl sm:text-4xl md:text-5xl font-black text-white tracking-tight leading-normal py-1 truncate ${
       isWaveStarted ? "hover:text-[#ffcc00] cursor-pointer" : ""
     } transition-colors select-none`}
     >
@@ -242,7 +294,9 @@ export default function WaveView({
     <div
     className="relative flex-shrink-0"
     onMouseEnter={() => setShowVolume(true)}
-    onMouseLeave={() => setShowVolume(false)}
+    onMouseLeave={() => {
+      if (!isVolDraggingRef.current) setShowVolume(false);
+    }}
     >
     <button
     className="w-10 h-10 sm:w-11 sm:h-11 aspect-square rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/15 backdrop-blur-xl transition flex items-center justify-center outline-none shrink-0"
@@ -260,10 +314,8 @@ export default function WaveView({
       max="100"
       step="1"
       value={volume}
-      onMouseDown={() => onIsDraggingVol(true)}
-      onMouseUp={() => onIsDraggingVol(false)}
-      onTouchStart={() => onIsDraggingVol(true)}
-      onTouchEnd={() => onIsDraggingVol(false)}
+      onMouseDown={handleVolDragStart}
+      onTouchStart={handleVolDragStart}
       onChange={onVolumeChange}
       className="h-1.5 w-20 -rotate-90 appearance-none bg-white/20 rounded-full cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white"
       />
@@ -289,6 +341,7 @@ export default function WaveView({
     <div
     ref={capsuleRef}
     onMouseDown={handleCapsuleMouseDown}
+    onContextMenu={onTrackContextMenu}
     className={`relative flex-1 min-w-0 h-11 sm:h-13 bg-white/10 ${
       isWaveStarted ? "hover:bg-white/15 cursor-pointer" : "cursor-default"
     } backdrop-blur-xl border border-white/15 rounded-full overflow-hidden select-none transition flex-shrink shadow-none`}
@@ -307,7 +360,7 @@ export default function WaveView({
       animation: overflowOffset > 0 ? "marquee-pingpong 7s ease-in-out infinite alternate" : "none",
       "--scroll-dist": `-${overflowOffset}px`,
     } as React.CSSProperties}
-    className="whitespace-nowrap inline-block text-xs sm:text-sm font-semibold truncate"
+    className="whitespace-nowrap inline-block text-xs sm:text-sm font-semibold"
     >
     {trackTitle}
     </span>
@@ -328,7 +381,7 @@ export default function WaveView({
     />
     </button>
 
-    <div className="relative flex-shrink-0">
+    <div ref={menuRef} className="relative flex-shrink-0">
     <button
     disabled={!isWaveStarted}
     onClick={() => setShowMenu(!showMenu)}
@@ -339,6 +392,18 @@ export default function WaveView({
 
     {showMenu && isWaveStarted && (
       <div className="absolute right-0 bottom-14 w-52 bg-[#121218]/95 backdrop-blur-2xl border border-white/15 rounded-2xl p-2 shadow-2xl text-left z-30 space-y-1">
+      {onOpenQueue && (
+        <button
+        onClick={() => {
+          setShowMenu(false);
+          onOpenQueue();
+        }}
+        className="w-full flex items-center space-x-2 px-3 py-2 rounded-xl hover:bg-white/10 text-xs text-white transition"
+        >
+        <ListMusic className="w-3.5 h-3.5 aspect-square shrink-0" />
+        <span>Очередь</span>
+        </button>
+      )}
       <button
       onClick={() => {
         setShowMenu(false);

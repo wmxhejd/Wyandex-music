@@ -10,7 +10,9 @@ use crate::models::{FileInfoResult, YandexConfig};
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 
-const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+pub const STREAM_CACHE_TTL_SECS: u64 = 300;
+const CACHE_TTL: Duration = Duration::from_secs(STREAM_CACHE_TTL_SECS);
+const MAX_STREAM_CACHE_ENTRIES: usize = 128;
 const MAX_CHUNK_BYTES: u64 = 1_048_576;
 const PREBUFFER_BYTES: u64 = 1_572_864;
 const MAX_PREBUFFER_ENTRIES: usize = 6;
@@ -115,6 +117,33 @@ fn decrypt_encraw(key_hex: &str, aligned_offset: u64, data: &mut [u8]) -> Result
     Ok(())
 }
 
+pub fn insert_stream_cache(
+    cache: &Mutex<HashMap<String, CachedStreamInfo>>,
+    key: String,
+    info: FileInfoResult,
+    quality: &str,
+) {
+    let mut guard = crate::lock_mutex(cache);
+    guard.retain(|_, v| v.cached_at.elapsed() < CACHE_TTL);
+    if guard.len() >= MAX_STREAM_CACHE_ENTRIES && !guard.contains_key(&key) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.cached_at)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(
+        key,
+        CachedStreamInfo {
+            info,
+            quality: quality.to_string(),
+            cached_at: Instant::now(),
+        },
+    );
+}
+
 async fn resolve_cached_or_fresh(
     ctx: &ProxyContext,
     track_id: &str,
@@ -123,7 +152,7 @@ async fn resolve_cached_or_fresh(
 ) -> Result<FileInfoResult, String> {
     let cache_key = format!("{}:{}", track_id, quality);
     if !force_refresh {
-        let guard = ctx.stream_cache.lock().unwrap();
+        let guard = crate::lock_mutex(&ctx.stream_cache);
         if let Some(entry) = guard.get(&cache_key) {
             if entry.cached_at.elapsed() < CACHE_TTL {
                 return Ok(entry.info.clone());
@@ -132,7 +161,7 @@ async fn resolve_cached_or_fresh(
     }
 
     let (token, device_id) = {
-        let cfg = ctx.config.lock().unwrap();
+        let cfg = crate::lock_mutex(&ctx.config);
         let token = cfg.access_token.clone().ok_or("Not authenticated")?;
         let device_id = cfg
             .device_id
@@ -143,16 +172,7 @@ async fn resolve_cached_or_fresh(
 
     let client = YandexApiClient::with_client(ctx.http_client.clone(), token, device_id);
     let info = client.resolve_stream_info(track_id, quality).await?;
-
-    let mut guard = ctx.stream_cache.lock().unwrap();
-    guard.insert(
-        cache_key,
-        CachedStreamInfo {
-            info: info.clone(),
-            quality: quality.to_string(),
-            cached_at: Instant::now(),
-        },
-    );
+    insert_stream_cache(&ctx.stream_cache, cache_key, info.clone(), quality);
 
     Ok(info)
 }
@@ -164,10 +184,6 @@ async fn fetch_cdn_range(
 ) -> Result<reqwest::Response, String> {
     let mut last_err = String::new();
     for url in urls {
-        let mut req = client.get(url);
-        if let Some(r) = range_header {
-            req = req.header("Range", r);
-        }
         for attempt in 0..2 {
             let mut r_req = client.get(url);
             if let Some(r) = range_header {
@@ -189,15 +205,34 @@ async fn fetch_cdn_range(
                 }
             }
         }
-        let _ = req;
     }
     Err(last_err)
+}
+
+async fn fetch_cdn_with_refresh(
+    ctx: &ProxyContext,
+    track_id: &str,
+    quality: &str,
+    info: &mut FileInfoResult,
+    range_header: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    match fetch_cdn_range(&ctx.stream_client, &info.urls, range_header).await {
+        Ok(r) => Ok(r),
+        Err(first_err) => {
+            if let Ok(fresh) = resolve_cached_or_fresh(ctx, track_id, quality, true).await {
+                *info = fresh;
+                fetch_cdn_range(&ctx.stream_client, &info.urls, range_header).await
+            } else {
+                Err(first_err)
+            }
+        }
+    }
 }
 
 pub async fn prebuffer_track_head(ctx: &ProxyContext, track_id: &str, quality: &str) -> Result<(), String> {
     let cache_key = format!("{}:{}", track_id, quality);
     {
-        let guard = ctx.prebuffer_cache.lock().unwrap();
+        let guard = crate::lock_mutex(&ctx.prebuffer_cache);
         if let Some(existing) = guard.get(&cache_key) {
             if existing.cached_at.elapsed() < CACHE_TTL {
                 return Ok(());
@@ -208,20 +243,20 @@ pub async fn prebuffer_track_head(ctx: &ProxyContext, track_id: &str, quality: &
     let mut info = resolve_cached_or_fresh(ctx, track_id, quality, false).await?;
     let mime = codec_mime(&info.codec);
     let range_hdr = format!("bytes=0-{}", PREBUFFER_BYTES - 1);
-    let resp = match fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&range_hdr)).await {
-        Ok(r) => r,
-        Err(_) => {
-            info = resolve_cached_or_fresh(ctx, track_id, quality, true).await?;
-            fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&range_hdr)).await?
-        }
-    };
+    let resp = fetch_cdn_with_refresh(ctx, track_id, quality, &mut info, Some(&range_hdr)).await?;
     let total_size = resp
         .headers()
         .get("content-range")
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_range_total)
         .and_then(|(_, _, t)| t)
-        .or_else(|| resp.content_length());
+        .or_else(|| {
+            if resp.status().as_u16() == 200 {
+                resp.content_length()
+            } else {
+                None
+            }
+        });
 
     let mut bytes = resp
         .bytes()
@@ -235,7 +270,7 @@ pub async fn prebuffer_track_head(ctx: &ProxyContext, track_id: &str, quality: &
         }
     }
 
-    let mut guard = ctx.prebuffer_cache.lock().unwrap();
+    let mut guard = crate::lock_mutex(&ctx.prebuffer_cache);
     if guard.len() >= MAX_PREBUFFER_ENTRIES {
         if let Some(oldest_key) = guard
             .iter()
@@ -293,38 +328,23 @@ async fn stream_cdn_body(
         .await
         .map_err(|e| format!("Stream read error: {}", e))?
     {
-        if let Some(ref mut c) = cipher {
-            let mut buf = chunk.to_vec();
-            c.apply_keystream(&mut buf);
-            let slice = if skip_prefix > 0 {
-                if skip_prefix >= buf.len() {
-                    skip_prefix -= buf.len();
-                    continue;
-                }
-                let s = &buf[skip_prefix..];
-                skip_prefix = 0;
-                s
-            } else {
-                &buf[..]
-            };
-            if socket.write_all(slice).await.is_err() {
-                return Ok(());
-            }
+        let mut decrypted;
+        let raw: &[u8] = if let Some(ref mut c) = cipher {
+            decrypted = chunk.to_vec();
+            c.apply_keystream(&mut decrypted);
+            &decrypted
         } else {
-            let slice = if skip_prefix > 0 {
-                if skip_prefix >= chunk.len() {
-                    skip_prefix -= chunk.len();
-                    continue;
-                }
-                let s = &chunk[skip_prefix..];
-                skip_prefix = 0;
-                s
-            } else {
-                &chunk[..]
-            };
-            if socket.write_all(slice).await.is_err() {
-                return Ok(());
-            }
+            &chunk
+        };
+
+        if skip_prefix >= raw.len() {
+            skip_prefix -= raw.len();
+            continue;
+        }
+        let slice = &raw[skip_prefix..];
+        skip_prefix = 0;
+        if socket.write_all(slice).await.is_err() {
+            return Ok(());
         }
     }
     let _ = socket.flush().await;
@@ -372,7 +392,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
 
     let cache_key = format!("{}:{}", track_id, quality);
     let prebuffered = {
-        let guard = ctx.prebuffer_cache.lock().unwrap();
+        let guard = crate::lock_mutex(&ctx.prebuffer_cache);
         guard
             .get(&cache_key)
             .filter(|p| p.cached_at.elapsed() < CACHE_TTL)
@@ -430,13 +450,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
     let mime = codec_mime(&info.codec);
 
     if method.eq_ignore_ascii_case("HEAD") {
-        let mut resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some("bytes=0-0")).await;
-        if resp.is_err() {
-            if let Ok(fresh) = resolve_cached_or_fresh(&ctx, track_id, quality, true).await {
-                info = fresh;
-                resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some("bytes=0-0")).await;
-            }
-        }
+        let resp = fetch_cdn_with_refresh(&ctx, track_id, quality, &mut info, Some("bytes=0-0")).await;
         if let Ok(r) = resp {
             let total = r
                 .headers()
@@ -474,14 +488,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
 
             if let Some(total) = pre.total_size {
                 let tail_range = format!("bytes={}-", pre_len);
-                let mut resp =
-                    fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&tail_range)).await;
-                if resp.is_err() {
-                    if let Ok(fresh) = resolve_cached_or_fresh(&ctx, track_id, quality, true).await {
-                        info = fresh;
-                        resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&tail_range)).await;
-                    }
-                }
+                let resp = fetch_cdn_with_refresh(&ctx, track_id, quality, &mut info, Some(&tail_range)).await;
                 if let Ok(cdn_resp) = resp {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -504,13 +511,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
             }
         }
 
-        let mut resp = fetch_cdn_range(&ctx.stream_client, &info.urls, None).await;
-        if resp.is_err() {
-            if let Ok(fresh) = resolve_cached_or_fresh(&ctx, track_id, quality, true).await {
-                info = fresh;
-                resp = fetch_cdn_range(&ctx.stream_client, &info.urls, None).await;
-            }
-        }
+        let resp = fetch_cdn_with_refresh(&ctx, track_id, quality, &mut info, None).await;
         let cdn_resp = match resp {
             Ok(r) => r,
             Err(e) => {
@@ -570,14 +571,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
                     }
 
                     let tail_range = format!("bytes={}-", pre_len);
-                    let mut resp =
-                        fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&tail_range)).await;
-                    if resp.is_err() {
-                        if let Ok(fresh) = resolve_cached_or_fresh(&ctx, track_id, quality, true).await {
-                            info = fresh;
-                            resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&tail_range)).await;
-                        }
-                    }
+                    let resp = fetch_cdn_with_refresh(&ctx, track_id, quality, &mut info, Some(&tail_range)).await;
                     if let Ok(cdn_resp) = resp {
                         let remain = total.saturating_sub(req_start);
                         let head = format!(
@@ -609,13 +603,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
         };
         let fetch_range_hdr = format!("bytes={}-", fetch_start);
 
-        let mut resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&fetch_range_hdr)).await;
-        if resp.is_err() {
-            if let Ok(fresh) = resolve_cached_or_fresh(&ctx, track_id, quality, true).await {
-                info = fresh;
-                resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&fetch_range_hdr)).await;
-            }
-        }
+        let resp = fetch_cdn_with_refresh(&ctx, track_id, quality, &mut info, Some(&fetch_range_hdr)).await;
 
         let cdn_resp = match resp {
             Ok(r) => r,
@@ -696,13 +684,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
     };
     let fetch_range_hdr = format!("bytes={}-{}", fetch_start, capped_end);
 
-    let mut resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&fetch_range_hdr)).await;
-    if resp.is_err() {
-        if let Ok(fresh) = resolve_cached_or_fresh(&ctx, track_id, quality, true).await {
-            info = fresh;
-            resp = fetch_cdn_range(&ctx.stream_client, &info.urls, Some(&fetch_range_hdr)).await;
-        }
-    }
+    let resp = fetch_cdn_with_refresh(&ctx, track_id, quality, &mut info, Some(&fetch_range_hdr)).await;
 
     let cdn_resp = match resp {
         Ok(r) => r,
@@ -739,11 +721,20 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
         &[]
     };
 
-    if status_code == 206 {
-        let total_str = cdn_content_range
-            .and_then(|(_, _, t)| t)
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| "*".to_string());
+    if status_code == 206 || req_start > 0 {
+        if status_code != 206 && req_start >= bytes.len() as u64 {
+            let hdrs = [("Content-Range", format!("bytes */{}", bytes.len()))];
+            let _ = write_response(&mut writer_half, "416 Range Not Satisfiable", &hdrs, b"").await;
+            return Ok(());
+        }
+        let total_str = if status_code == 206 {
+            cdn_content_range
+                .and_then(|(_, _, t)| t)
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "*".to_string())
+        } else {
+            bytes.len().to_string()
+        };
         let end_byte = if body.is_empty() {
             req_start
         } else {

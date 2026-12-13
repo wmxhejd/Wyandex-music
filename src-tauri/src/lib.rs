@@ -2,6 +2,8 @@ pub mod models;
 pub mod translit;
 pub mod api;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub mod mpris;
 pub mod commands;
 
 use std::collections::HashMap;
@@ -12,19 +14,32 @@ use tauri::{
     Emitter, Manager,
 };
 use models::YandexConfig;
-use api::{client::{build_http_client, build_stream_client}, load_config, YandexApiClient};
+use api::{client::{build_http_client, build_stream_client}, load_config};
 use proxy::{start_proxy_server, CachedStreamInfo, PrebufferedHead, ProxyContext};
+
+pub fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Clone)]
+pub struct CachedLyrics {
+    pub result: models::LyricsResult,
+    pub cached_at: std::time::Instant,
+}
 
 pub struct AppState {
     pub http_client: reqwest::Client,
     pub stream_client: reqwest::Client,
-    pub api_client: Mutex<Option<YandexApiClient>>,
     pub config: Arc<Mutex<YandexConfig>>,
     pub rotor_session: Mutex<Option<RotorSession>>,
     pub fonts_cache: Mutex<Option<Vec<String>>>,
     pub stream_cache: Arc<Mutex<HashMap<String, CachedStreamInfo>>>,
     pub prebuffer_cache: Arc<Mutex<HashMap<String, PrebufferedHead>>>,
+    pub lyrics_cache: Arc<Mutex<HashMap<String, CachedLyrics>>>,
+    pub lyrics_inflight: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Result<models::LyricsResult, String>>>>>>, 
     pub proxy_port: u16,
+    #[cfg(target_os = "linux")]
+    pub mpris_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<mpris::MprisCommand>>>,
 }
 
 #[derive(Clone)]
@@ -43,18 +58,12 @@ pub fn run() {
 
     let http_client = build_http_client();
     let stream_client = build_stream_client();
-    let device_id = config
-        .device_id
-        .clone()
-        .unwrap_or_else(|| "desktop".to_string());
-    let api_client = config
-        .access_token
-        .as_ref()
-        .map(|token| YandexApiClient::with_client(http_client.clone(), token.clone(), device_id));
 
     let shared_config = Arc::new(Mutex::new(config));
     let stream_cache = Arc::new(Mutex::new(HashMap::new()));
     let prebuffer_cache = Arc::new(Mutex::new(HashMap::new()));
+    let lyrics_cache = Arc::new(Mutex::new(HashMap::new()));
+    let lyrics_inflight = Arc::new(Mutex::new(HashMap::new()));
 
     let proxy_port = tauri::async_runtime::block_on(start_proxy_server(ProxyContext {
         http_client: http_client.clone(),
@@ -67,13 +76,16 @@ pub fn run() {
     let app_state = AppState {
         http_client,
         stream_client,
-        api_client: Mutex::new(api_client),
         config: shared_config,
         rotor_session: Mutex::new(None),
         fonts_cache: Mutex::new(None),
         stream_cache,
         prebuffer_cache,
+        lyrics_cache,
+        lyrics_inflight,
         proxy_port,
+        #[cfg(target_os = "linux")]
+        mpris_tx: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -81,6 +93,11 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .manage(app_state)
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            {
+                let tx = mpris::start_mpris(app.handle().clone());
+                *lock_mutex(&app.state::<AppState>().mpris_tx) = Some(tx);
+            }
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -90,9 +107,7 @@ pub fn run() {
                         .and_then(|result| result.ok());
 
                     if let (Some(fonts), Some(state)) = (collected, handle.try_state::<AppState>()) {
-                        if let Ok(mut cache) = state.fonts_cache.lock() {
-                            *cache = Some(fonts);
-                        }
+                        *lock_mutex(&state.fonts_cache) = Some(fonts);
                     }
                 });
             }
@@ -178,6 +193,7 @@ pub fn run() {
             commands::get_stream_url,
             commands::prefetch_track,
             commands::get_music_history,
+            commands::get_music_history_grouped,
             commands::send_play,
             commands::get_liked_tracks,
             commands::get_liked_track_ids,
@@ -194,13 +210,20 @@ pub fn run() {
             commands::toggle_like_track,
             commands::check_is_liked,
             commands::get_lyrics,
+            commands::prefetch_lyrics,
             commands::check_auth,
             commands::logout,
             commands::get_artist_info,
             commands::get_artist_tracks,
+            commands::get_artist_albums,
             commands::get_album_with_tracks,
             commands::search_albums,
             commands::list_system_fonts,
+            commands::update_mpris_metadata,
+            commands::update_mpris_playback,
+            commands::update_mpris_position,
+            commands::update_mpris_volume,
+            commands::clear_mpris,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

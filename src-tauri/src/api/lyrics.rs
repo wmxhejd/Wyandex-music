@@ -26,30 +26,9 @@ fn clean_term(s: &str) -> String {
         .join(" ")
 }
 
-fn cyrillic_to_latin(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            'а' => out.push('a'), 'б' => out.push('b'), 'в' => out.push('v'),
-            'г' => out.push('g'), 'д' => out.push('d'), 'е' | 'ё' => out.push('e'),
-            'ж' => out.push_str("zh"), 'з' => out.push('z'), 'и' => out.push('i'),
-            'й' => out.push('y'), 'к' => out.push('k'), 'л' => out.push('l'),
-            'м' => out.push('m'), 'н' => out.push('n'), 'о' => out.push('o'),
-            'п' => out.push('p'), 'р' => out.push('r'), 'с' => out.push('s'),
-            'т' => out.push('t'), 'у' => out.push('u'), 'ф' => out.push('f'),
-            'х' => out.push_str("kh"), 'ц' => out.push_str("ts"), 'ч' => out.push_str("ch"),
-            'ш' => out.push_str("sh"), 'щ' => out.push_str("shch"), 'ъ' | 'ь' => {},
-            'ы' => out.push('y'), 'э' => out.push('e'), 'ю' => out.push_str("yu"),
-            'я' => out.push_str("ya"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn normalize_for_match(s: &str) -> String {
     let cleaned = clean_term(s).to_lowercase();
-    let latin = cyrillic_to_latin(&cleaned);
+    let latin = crate::translit::cyr_to_lat(&cleaned).replace("shch", "sch");
     latin
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
@@ -620,7 +599,12 @@ impl YandexApiClient {
     async fn fetch_lyricsovh(&self, artist: &str, title: &str) -> Option<String> {
         let clean_title = clean_term(title);
         let clean_artist = clean_term(artist);
-        let url = format!("https://api.lyrics.ovh/v1/{}/{}", clean_artist, clean_title);
+        let mut parsed = url::Url::parse("https://api.lyrics.ovh/v1").ok()?;
+        parsed
+            .path_segments_mut()
+            .ok()?
+            .push(&clean_artist)
+            .push(&clean_title);
 
         #[derive(Deserialize)]
         struct OvhResp {
@@ -629,7 +613,7 @@ impl YandexApiClient {
 
         let resp = self
             .client
-            .get(&url)
+            .get(parsed)
             .timeout(std::time::Duration::from_secs(3))
             .send()
             .await
@@ -742,10 +726,12 @@ impl YandexApiClient {
             .or(kl_plain)
             .or(ovh_plain);
 
-        if plain_lyrics.is_none() && synced_lyrics.is_some() {
-            let extracted = extract_plain_from_lrc(synced_lyrics.as_ref().unwrap());
-            if !extracted.is_empty() {
-                plain_lyrics = Some(extracted);
+        if plain_lyrics.is_none() {
+            if let Some(ref synced) = synced_lyrics {
+                let extracted = extract_plain_from_lrc(synced);
+                if !extracted.is_empty() {
+                    plain_lyrics = Some(extracted);
+                }
             }
         }
 

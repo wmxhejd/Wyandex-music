@@ -100,8 +100,8 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
                     const item = v as any;
                     result[k] = {
                         glowEnabled: item.glowEnabled !== undefined ? item.glowEnabled : (item.enabled !== undefined ? item.enabled : true),
-                                                                                cosmosEnabled: item.cosmosEnabled !== undefined ? item.cosmosEnabled : true,
-                                                                                brightness: item.brightness ?? 100,
+                        cosmosEnabled: item.cosmosEnabled !== undefined ? item.cosmosEnabled : true,
+                        brightness: item.brightness ?? 100,
                     };
                 }
                 return { ...DEFAULT_CONFIGS, ...result };
@@ -153,7 +153,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
 
         observer.observe(node);
         return () => observer.disconnect();
-    }, [currentSubpage, fontQuery, fonts.length, visibleCount]);
+    }, [currentSubpage, fontQuery, fonts.length]);
 
     const handleMasterToggle = () => {
         const next = !masterEnabled;

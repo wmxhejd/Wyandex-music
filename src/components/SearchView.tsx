@@ -40,10 +40,29 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
   const [error, setError] = useState("");
   const [searchType, setSearchType] = useState<SearchType>("top");
   const requestIdRef = useRef(0);
+  const [visibleGridCount, setVisibleGridCount] = useState(24);
+  const gridSentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     requestIdRef.current += 1;
+    setVisibleGridCount(24);
   }, [query, searchType]);
+
+  useEffect(() => {
+    const node = gridSentinelRef.current;
+    if (!node) return;
+    const total = searchType === "album" ? albums.length : artists.length;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleGridCount((c) => Math.min(total, c + 24));
+        }
+      },
+      { rootMargin: "320px 0px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [searchType, albums.length, artists.length, visibleGridCount]);
 
   useEffect(() => {
     if (!query.trim()) {
@@ -125,6 +144,7 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
     <div className="relative border-b border-white/10 focus-within:border-[#ffcc00] transition-colors pb-2.5 sm:pb-3">
     <Search className="absolute left-1 top-1/2 -translate-y-1/2 text-white/40 w-5 h-5 sm:w-6 sm:h-6 aspect-square shrink-0" />
     <input
+    id="search-view-input"
     type="text"
     autoFocus
     value={query}
@@ -187,7 +207,7 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
         <div>
         <h2 className="text-base sm:text-lg font-bold text-white mb-3">Исполнители</h2>
         <div className="flex gap-4 overflow-x-auto pb-3">
-        {artists.map((artist) => {
+        {artists.slice(0, visibleGridCount).map((artist) => {
           const coverUrl = getArtistCoverUrl(artist);
           return (
             <div
@@ -222,14 +242,28 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
         <TrackList tracks={tracks.slice(0, 15)} onPlayTrack={onPlayTrack} />
         </div>
       )}
+
+      {!error && artists.length === 0 && tracks.length === 0 && (
+        <div className="text-center py-16 text-white/30 text-xs sm:text-sm">
+        Ничего не найдено
+        </div>
+      )}
       </div>
     )}
 
-    {!loading && query.trim() && searchType === "track" && tracks.length > 0 && (
-      <TrackList tracks={tracks} onPlayTrack={onPlayTrack} />
+    {!loading && query.trim() && searchType === "track" && (
+      tracks.length > 0 ? (
+        <TrackList tracks={tracks} onPlayTrack={onPlayTrack} />
+      ) : !error ? (
+        <div className="text-center py-16 text-white/30 text-xs sm:text-sm">
+        Треки не найдены
+        </div>
+      ) : null
     )}
 
-    {!loading && query.trim() && searchType === "artist" && artists.length > 0 && (
+    {!loading && query.trim() && searchType === "artist" && (
+      artists.length > 0 ? (
+      <>
       <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-5">
       {artists.map((artist) => {
         const coverUrl = getArtistCoverUrl(artist);
@@ -259,13 +293,21 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
         );
       })}
       </div>
+      {visibleGridCount < artists.length && <div ref={gridSentinelRef} className="h-8" />}
+      </>
+      ) : !error ? (
+        <div className="text-center py-16 text-white/30 text-xs sm:text-sm">
+        Исполнители не найдены
+        </div>
+      ) : null
     )}
 
     {!loading && query.trim() && searchType === "album" && (
       <div>
       {albums.length > 0 ? (
+        <>
         <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4.5">
-        {albums.map((album) => {
+        {albums.slice(0, visibleGridCount).map((album) => {
           const coverUrl = getAlbumCoverUrl(album.coverUri);
           return (
             <div
@@ -294,6 +336,8 @@ export default function SearchView({ query, onQueryChange, onPlayTrack, onArtist
           );
         })}
         </div>
+        {visibleGridCount < albums.length && <div ref={gridSentinelRef} className="h-8" />}
+        </>
       ) : (
         <div className="text-center py-16 text-white/30 text-xs sm:text-sm">
         Альбомы не найдены

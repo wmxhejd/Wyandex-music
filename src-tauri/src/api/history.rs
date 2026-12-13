@@ -128,6 +128,273 @@ fn parse_track_value(item: &serde_json::Value) -> Option<Track> {
 }
 
 impl YandexApiClient {
+    pub async fn get_music_history_grouped(&self) -> Result<Vec<crate::models::HistoryDay>, String> {
+        let resp = self
+            .get_query("/music-history", &[("fullModelsCount", "50")])
+            .await?;
+
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse music history: {}", e))?;
+
+        let tabs = json["result"]["historyTabs"]
+            .as_array()
+            .or_else(|| json["historyTabs"].as_array());
+
+        let Some(tabs) = tabs else {
+            return Ok(Vec::new());
+        };
+
+        struct RawBlock {
+            context_type: String,
+            context_title: String,
+            context_cover: Option<String>,
+            context_id: Option<String>,
+            track_ids: Vec<String>,
+        }
+
+        let json_id_str = |v: &serde_json::Value| -> Option<String> {
+            match v {
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            }
+        };
+
+        let mut context_cache: HashMap<(String, String), (String, Option<String>)> = HashMap::new();
+        let mut day_blocks: Vec<(String, Vec<RawBlock>)> = Vec::new();
+        let mut resolved_map: HashMap<String, Track> = HashMap::new();
+        let mut missing_set: HashSet<String> = HashSet::new();
+        let mut missing_ids: Vec<String> = Vec::new();
+
+        for tab in tabs {
+            let date = tab["date"].as_str().unwrap_or("").to_string();
+            let Some(items) = tab["items"].as_array() else {
+                continue;
+            };
+
+            let mut parsed_blocks: Vec<RawBlock> = Vec::new();
+
+            for block in items {
+                let Some(tracks) = block["tracks"].as_array() else {
+                    continue;
+                };
+
+                let ctx = &block["context"];
+                let ctx_type = ctx["type"].as_str().unwrap_or("other").to_string();
+                let ctx_data = &ctx["data"];
+                let fm = &ctx_data["fullModel"];
+                let item_id = &ctx_data["itemId"];
+
+                let (mut ctx_title, mut ctx_cover, ctx_id) = match ctx_type.as_str() {
+                    "wave" => {
+                        let seed = item_id["seeds"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let title = fm["wave"]["title"]
+                            .as_str()
+                            .or_else(|| fm["wave"]["header"].as_str())
+                            .unwrap_or("Моя волна")
+                            .to_string();
+                        let cover = fm["wave"]["agent"]["cover"]["uri"]
+                            .as_str()
+                            .or_else(|| fm["simpleWaveForegroundImageUrl"].as_str())
+                            .map(|s| s.to_string());
+                        (title, cover, seed)
+                    }
+                    "artist" => {
+                        let id = json_id_str(&item_id["id"]).or_else(|| json_id_str(&fm["artist"]["id"]));
+                        let title = fm["artist"]["name"]
+                            .as_str()
+                            .unwrap_or("Исполнитель")
+                            .to_string();
+                        let cover = fm["artist"]["cover"]["uri"]
+                            .as_str()
+                            .map(|s| s.to_string());
+                        (title, cover, id)
+                    }
+                    "playlist" => {
+                        let kind = json_id_str(&item_id["kind"]).or_else(|| json_id_str(&fm["playlist"]["kind"]));
+                        let fallback_title = if kind.as_deref() == Some("3") {
+                            "Мне нравится"
+                        } else {
+                            "Плейлист"
+                        };
+                        let title = fm["playlist"]["title"]
+                            .as_str()
+                            .unwrap_or(fallback_title)
+                            .to_string();
+                        let cover = fm["playlist"]["cover"]["uri"]
+                            .as_str()
+                            .or_else(|| {
+                                fm["playlist"]["cover"]["itemsUri"]
+                                    .as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(|v| v.as_str())
+                            })
+                            .map(|s| s.to_string());
+                        (title, cover, kind)
+                    }
+                    "album" => {
+                        let id = json_id_str(&item_id["id"]).or_else(|| json_id_str(&fm["album"]["id"]));
+                        let title = fm["album"]["title"]
+                            .as_str()
+                            .unwrap_or("Альбом")
+                            .to_string();
+                        let cover = fm["album"]["coverUri"]
+                            .as_str()
+                            .map(|s| s.to_string());
+                        (title, cover, id)
+                    }
+                    "search" => ("Поиск".to_string(), None, None),
+                    _ => ("Прослушано".to_string(), None, None),
+                };
+
+                if let Some(ref cid) = ctx_id {
+                    let cache_key = (ctx_type.clone(), cid.clone());
+                    if !fm.is_null() {
+                        context_cache.insert(cache_key, (ctx_title.clone(), ctx_cover.clone()));
+                    } else if let Some((cached_title, cached_cover)) = context_cache.get(&cache_key) {
+                        ctx_title = cached_title.clone();
+                        if ctx_cover.is_none() {
+                            ctx_cover = cached_cover.clone();
+                        }
+                    }
+                }
+
+                let mut block_ids: Vec<String> = Vec::new();
+                let mut block_seen: HashSet<String> = HashSet::new();
+
+                for entry in tracks {
+                    let full_model = entry
+                        .get("data")
+                        .and_then(|d| d.get("fullModel"))
+                        .or_else(|| entry.get("fullModel"))
+                        .or_else(|| entry.get("track"));
+
+                    if let Some(fm_track) = full_model {
+                        if let Some(tr) = parse_track_value(fm_track) {
+                            if block_seen.insert(tr.id.clone()) {
+                                block_ids.push(tr.id.clone());
+                                resolved_map.entry(tr.id.clone()).or_insert(tr);
+                            }
+                            continue;
+                        }
+                    }
+
+                    let track_item_id = entry
+                        .get("data")
+                        .and_then(|d| d.get("itemId"))
+                        .or_else(|| entry.get("itemId"))
+                        .unwrap_or(entry);
+
+                    if let Some(id_raw) = json_id_str(&track_item_id["trackId"]).or_else(|| json_id_str(&track_item_id["id"])) {
+                        let clean_id = id_raw.split(':').next().unwrap_or(&id_raw).to_string();
+                        if block_seen.insert(clean_id.clone()) {
+                            block_ids.push(clean_id.clone());
+                            if !resolved_map.contains_key(&clean_id) && missing_set.insert(clean_id.clone()) {
+                                if let Some(aid) = json_id_str(&track_item_id["albumId"]) {
+                                    missing_ids.push(format!("{}:{}", clean_id, aid));
+                                } else {
+                                    missing_ids.push(clean_id);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if block_ids.is_empty() {
+                    continue;
+                }
+
+                let can_merge = parsed_blocks.last().map(|last| {
+                    last.context_type == ctx_type
+                        && last.context_title == ctx_title
+                        && last.context_id == ctx_id
+                }).unwrap_or(false);
+
+                if can_merge {
+                    if let Some(last) = parsed_blocks.last_mut() {
+                        for id in block_ids {
+                            if !last.track_ids.contains(&id) {
+                                last.track_ids.push(id);
+                            }
+                        }
+                    }
+                } else {
+                    parsed_blocks.push(RawBlock {
+                        context_type: ctx_type,
+                        context_title: ctx_title,
+                        context_cover: ctx_cover,
+                        context_id: ctx_id,
+                        track_ids: block_ids,
+                    });
+                }
+            }
+
+            if !parsed_blocks.is_empty() {
+                if let Some(existing_day) = day_blocks.iter_mut().find(|(d, _)| *d == date) {
+                    existing_day.1.extend(parsed_blocks);
+                } else {
+                    day_blocks.push((date, parsed_blocks));
+                }
+            }
+        }
+
+        for chunk in missing_ids.chunks(100) {
+            let mut body = HashMap::new();
+            body.insert("track-ids".to_string(), chunk.join(","));
+            if let Ok(r) = self.post("/tracks", &body).await {
+                if let Ok(wrapper) = r.json::<YandexResponse<Vec<Track>>>().await {
+                    for t in wrapper.result {
+                        let t = t.normalize_cover();
+                        resolved_map.insert(t.id.clone(), t);
+                    }
+                }
+            }
+        }
+
+        day_blocks.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let days = day_blocks
+            .into_iter()
+            .filter_map(|(date, raw_blocks)| {
+                let blocks: Vec<crate::models::HistoryBlock> = raw_blocks
+                    .into_iter()
+                    .filter_map(|rb| {
+                        let tracks: Vec<Track> = rb
+                            .track_ids
+                            .into_iter()
+                            .filter_map(|id| resolved_map.get(&id).cloned())
+                            .collect();
+                        if tracks.is_empty() {
+                            None
+                        } else {
+                            Some(crate::models::HistoryBlock {
+                                context_type: rb.context_type,
+                                context_title: rb.context_title,
+                                context_cover: rb.context_cover,
+                                context_id: rb.context_id,
+                                tracks,
+                            })
+                        }
+                    })
+                    .collect();
+
+                if blocks.is_empty() {
+                    None
+                } else {
+                    Some(crate::models::HistoryDay { date, blocks })
+                }
+            })
+            .collect();
+
+        Ok(days)
+    }
+
     pub async fn get_music_history(&self) -> Result<Vec<Track>, String> {
         let resp = self
             .get_query("/music-history", &[("fullModelsCount", "50")])

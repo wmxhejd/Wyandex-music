@@ -12,6 +12,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 static FILE_INFO_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+pub fn reset_file_info_cooldown() {
+    FILE_INFO_COOLDOWN_UNTIL.store(0, Ordering::Relaxed);
+}
+
 const SECRET_SALT: &str = "XGRjsaeHpOMIS23zpUtqxBiWhTXVeUQ8qAhscnPl";
 const LINUX_SECRET_KEY: &str = "uVNvVMAvdrvjtwN0VlhEt2";
 const CODECS: [&str; 7] = [
@@ -150,18 +154,27 @@ impl YandexApiClient {
                 candidates.push("lq");
             }
 
+            let total_candidates = candidates.len();
+            let mut not_allowed_count = 0usize;
             for q in candidates {
                 match self.get_file_info(track_id, q).await {
                     Ok(info) => return Ok(info),
                     Err(e) => {
-                        let is_blocked = e.contains("403") || e.contains("not-allowed");
+                        let is_auth_blocked = e.contains("HTTP 401") || e.contains("HTTP 403");
+                        let is_not_allowed = e.contains("not-allowed");
                         last_err = Some(e);
-                        if is_blocked {
-                            FILE_INFO_COOLDOWN_UNTIL.store(now_secs + 3600, Ordering::Relaxed);
+                        if is_auth_blocked {
+                            FILE_INFO_COOLDOWN_UNTIL.store(now_secs + 120, Ordering::Relaxed);
                             break;
+                        }
+                        if is_not_allowed {
+                            not_allowed_count += 1;
                         }
                     }
                 }
+            }
+            if not_allowed_count == total_candidates && total_candidates > 0 {
+                FILE_INFO_COOLDOWN_UNTIL.store(now_secs + 120, Ordering::Relaxed);
             }
         }
 
@@ -190,7 +203,7 @@ impl YandexApiClient {
             .map_err(|e| format!("Failed to parse download info: {}", e))?;
 
         let all_infos = wrapper.result;
-        let mut mp3_infos: Vec<DownloadInfo> = all_infos
+        let mp3_infos: Vec<DownloadInfo> = all_infos
             .iter()
             .filter(|info| info.codec.to_lowercase() == "mp3")
             .map(|info| DownloadInfo {
@@ -201,12 +214,7 @@ impl YandexApiClient {
             })
             .collect();
 
-        let mut chosen = if mp3_infos.is_empty() {
-            all_infos
-        } else {
-            mp3_infos.sort_by(|a, b| b.bitrate_in_kbps.cmp(&a.bitrate_in_kbps));
-            return Ok(mp3_infos);
-        };
+        let mut chosen = if mp3_infos.is_empty() { all_infos } else { mp3_infos };
         chosen.sort_by(|a, b| b.bitrate_in_kbps.cmp(&a.bitrate_in_kbps));
         Ok(chosen)
     }

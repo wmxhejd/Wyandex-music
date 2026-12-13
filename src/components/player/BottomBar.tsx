@@ -1,4 +1,4 @@
-import { Heart, Maximize2, FileText, Mic2 } from "lucide-react";
+import { Heart, Maximize2, FileText, Mic2, ListMusic } from "lucide-react";
 import PlaybackControls from "./PlaybackControls";
 import ProgressBar from "./ProgressBar";
 import VolumeSlider from "./VolumeSlider";
@@ -30,6 +30,8 @@ interface BottomBarProps {
   onOpenPlainLyrics: () => void;
   onOpenKaraokeLyrics: () => void;
   onVolumeChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onOpenQueue?: () => void;
+  onTrackContextMenu?: (e: React.MouseEvent) => void;
 }
 
 export default function BottomBar({
@@ -59,12 +61,14 @@ export default function BottomBar({
   onOpenPlainLyrics,
   onOpenKaraokeLyrics,
   onVolumeChange,
+  onOpenQueue,
+  onTrackContextMenu,
 }: BottomBarProps) {
   return (
     <div className="bg-white/[0.02] hover:bg-white/[0.04] backdrop-blur-md border-t border-white/[0.05] transition-colors select-none">
     <div className="px-3 sm:px-6 py-2.5 sm:py-3">
     <div className="flex items-center justify-between space-x-2 sm:space-x-4">
-    <div className="flex items-center space-x-2.5 sm:space-x-3 flex-1 min-w-0 max-w-[30%]">
+    <div onContextMenu={onTrackContextMenu} className="flex items-center space-x-2.5 sm:space-x-3 flex-1 min-w-0 max-w-[30%]">
     <div
     onClick={onExpand}
     className="relative group cursor-pointer shrink-0"
@@ -86,13 +90,13 @@ export default function BottomBar({
     <div className="min-w-0 flex-1">
     <h3
     onClick={onExpand}
-    className="text-white font-semibold text-xs sm:text-sm truncate cursor-pointer hover:text-primary transition"
+    className="text-white font-semibold text-xs sm:text-sm leading-normal py-0.5 truncate cursor-pointer hover:text-primary transition"
     >
     {title}
     </h3>
     <p
     onClick={onArtistClick}
-    className="text-[10px] sm:text-xs text-white/50 hover:text-white cursor-pointer transition truncate"
+    className="text-[10px] sm:text-xs text-white/50 hover:text-white cursor-pointer transition leading-normal truncate"
     >
     {artistNames}
     </p>
@@ -153,6 +157,15 @@ export default function BottomBar({
     >
     <Mic2 className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
     </button>
+
+    {onOpenQueue && (
+      <button
+      onClick={onOpenQueue}
+      className="p-1.5 text-white/60 hover:text-white transition shrink-0 cursor-pointer"
+      >
+      <ListMusic className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
+      </button>
+    )}
 
     <div className="flex items-center shrink-0 pl-0.5">
     <VolumeSlider

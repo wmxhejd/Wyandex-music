@@ -4,6 +4,8 @@ import LoginScreen from "./components/LoginScreen";
 import MainLayout from "./components/MainLayout";
 import { LikesProvider } from "./context/LikesContext";
 import { applyFont, readFont, FONT_EVENT } from "./utils/fonts";
+import { clearHistoryCache } from "./components/HistoryView";
+import { suspendAudioKeepalive } from "./utils/audioKeepalive";
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -24,8 +26,14 @@ function App() {
 
     const blockSpaceScroll = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const isRange = target?.tagName === "INPUT" && (target as HTMLInputElement).type === "range";
-      if (e.code === "Space" && !isRange && target?.tagName !== "BUTTON") {
+      const tag = target?.tagName;
+      const isInteractive =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        tag === "BUTTON" ||
+        Boolean(target?.isContentEditable);
+      if (e.code === "Space" && !isInteractive) {
         e.preventDefault();
       }
     };
@@ -75,6 +83,8 @@ function App() {
 
   const handleLogout = async () => {
     try {
+      clearHistoryCache();
+      suspendAudioKeepalive();
       await invoke("logout");
       setIsAuthenticated(false);
     } catch (error) {

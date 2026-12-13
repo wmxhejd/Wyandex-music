@@ -1,6 +1,6 @@
 [package]
 name = "wyandexmusic"
-version = "0.2.2"
+version = "0.2.3"
 description = "Modern Yandex Music Desktop Client"
 authors = ["Wyandexmusic Team"]
 edition = "2021"
@@ -42,3 +42,6 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server = { version = "0.10", features = ["tokio"] }

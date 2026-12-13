@@ -238,3 +238,20 @@ pub struct LyricsResult {
     pub synced_lyrics: Option<String>,
     pub providers: Vec<ProviderLyrics>,
 }
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryBlock {
+    pub context_type: String,
+    pub context_title: String,
+    pub context_cover: Option<String>,
+    pub context_id: Option<String>,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryDay {
+    pub date: String,
+    pub blocks: Vec<HistoryBlock>,
+}

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ListMusic, ArrowLeft } from "lucide-react";
 import TrackList from "./TrackList";
@@ -16,10 +16,27 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
   const [playlistTracks, setPlaylistTracks] = useState<Track[]>([]);
   const [loadingTracks, setLoadingTracks] = useState(false);
   const [error, setError] = useState("");
+  const [visiblePlaylists, setVisiblePlaylists] = useState(24);
+  const gridSentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     loadPlaylists();
   }, []);
+
+  useEffect(() => {
+    const node = gridSentinelRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisiblePlaylists((c) => Math.min(playlists.length, c + 24));
+        }
+      },
+      { rootMargin: "320px 0px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [playlists.length, visiblePlaylists, selectedPlaylist]);
 
   const loadPlaylists = async () => {
     try {
@@ -118,7 +135,7 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
     </div>
 
     <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4.5">
-    {playlists.map((playlist) => {
+    {playlists.slice(0, visiblePlaylists).map((playlist) => {
       const coverUrl = getCoverUrl(playlist);
 
       return (
@@ -148,6 +165,7 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
       );
     })}
     </div>
+    {visiblePlaylists < playlists.length && <div ref={gridSentinelRef} className="h-8" />}
     </div>
   );
 }

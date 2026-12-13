@@ -48,6 +48,7 @@ export function useCoverColors(coverUrl?: string, trackSeed = "default") {
   const [colors, setColors] = useState(() => getSeedPalette(trackSeed));
 
   useEffect(() => {
+    let cancelled = false;
     setColors(getSeedPalette(trackSeed));
 
     if (!coverUrl) return;
@@ -58,6 +59,7 @@ export function useCoverColors(coverUrl?: string, trackSeed = "default") {
     img.src = coverUrl;
 
     img.onload = () => {
+      if (cancelled) return;
       try {
         const canvas = document.createElement("canvas");
         canvas.width = 32;
@@ -99,11 +101,20 @@ export function useCoverColors(coverUrl?: string, trackSeed = "default") {
           const c2 = `hsl(${(h + 35) % 360}, ${Math.max(70, finalSat - 5)}%, 54%)`;
           const c3 = `hsl(${(h + 70) % 360}, ${Math.max(65, finalSat - 10)}%, 50%)`;
 
-          setColors({ c1, c2, c3 });
+          if (!cancelled) {
+            setColors({ c1, c2, c3 });
+          }
         }
       } catch {
-        setColors(getSeedPalette(trackSeed));
+        if (!cancelled) {
+          setColors(getSeedPalette(trackSeed));
+        }
       }
+    };
+
+    return () => {
+      cancelled = true;
+      img.onload = null;
     };
   }, [coverUrl, trackSeed]);
 

@@ -1,13 +1,14 @@
 export function resolveDuration(audioDuration: number, fallbackMs: number): number {
+  const fallbackSecs = Number.isFinite(fallbackMs) && fallbackMs > 0 ? fallbackMs / 1000 : 0;
+
   if (Number.isFinite(audioDuration) && audioDuration > 0) {
+    if (fallbackSecs > 5 && audioDuration < fallbackSecs * 0.25) {
+      return fallbackSecs;
+    }
     return audioDuration;
   }
 
-  if (Number.isFinite(fallbackMs) && fallbackMs > 0) {
-    return fallbackMs / 1000;
-  }
-
-  return 0;
+  return fallbackSecs;
 }
 
 export function isEventForTrack(

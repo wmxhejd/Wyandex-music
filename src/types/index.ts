@@ -31,3 +31,16 @@ export interface AccountInfo {
     displayName?: string;
   };
 }
+
+export interface HistoryBlock {
+  contextType: string;
+  contextTitle: string;
+  contextCover?: string | null;
+  contextId?: string | null;
+  tracks: Track[];
+}
+
+export interface HistoryDay {
+  date: string;
+  blocks: HistoryBlock[];
+}

@@ -1,12 +1,16 @@
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use crate::api::{save_config, YandexApiClient};
 use crate::models::{LyricsResult, YandexConfig};
-use crate::AppState;
+use crate::{lock_mutex, AppState};
+
+const LYRICS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const LYRICS_EMPTY_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+const MAX_LYRICS_CACHE_ENTRIES: usize = 32;
 
 const YANDEX_OAUTH_URL: &str = "https://oauth.yandex.ru/authorize?response_type=token&display=popup&scope=music%3Acontent&scope=music%3Aread&scope=music%3Awrite&client_id=97fe03033fa34407ac9bcf91d5afed5b&redirect_uri=music-application%3A%2F%2Fdesktop%2Foauth&origin=music_desktop&language=ru";
 
 fn client_from_state(state: &State<'_, AppState>) -> Result<YandexApiClient, String> {
-    let cfg = state.config.lock().unwrap();
+    let cfg = lock_mutex(&state.config);
     let token = cfg.access_token.clone().ok_or("Not authenticated")?;
     let device_id = cfg
         .device_id
@@ -20,7 +24,7 @@ fn client_from_state(state: &State<'_, AppState>) -> Result<YandexApiClient, Str
 }
 
 fn client_and_uid(state: &State<'_, AppState>) -> Result<(YandexApiClient, u64), String> {
-    let cfg = state.config.lock().unwrap();
+    let cfg = lock_mutex(&state.config);
     let token = cfg.access_token.clone().ok_or("Not authenticated")?;
     let uid = cfg
         .user_id
@@ -84,10 +88,7 @@ pub async fn open_auth_window(app: tauri::AppHandle) -> Result<(), String> {
 
                 tauri::async_runtime::spawn(async move {
                     let (http_client, device_id) = if let Some(st) = app_clone.try_state::<AppState>() {
-                        let dev = st
-                            .config
-                            .lock()
-                            .unwrap()
+                        let dev = lock_mutex(&st.config)
                             .device_id
                             .clone()
                             .unwrap_or_else(|| "desktop".to_string());
@@ -99,10 +100,12 @@ pub async fn open_auth_window(app: tauri::AppHandle) -> Result<(), String> {
                     let api_client =
                         YandexApiClient::with_client(http_client, token.clone(), device_id.clone());
 
-                    let user_id = if let Ok(account) = api_client.get_account_status().await {
-                        Some(account.uid.to_string())
-                    } else {
-                        None
+                    let user_id = match api_client.get_account_status().await {
+                        Ok(account) => Some(account.uid.to_string()),
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            api_client.get_account_status().await.ok().map(|a| a.uid.to_string())
+                        }
                     };
 
                     let config = YandexConfig {
@@ -112,13 +115,14 @@ pub async fn open_auth_window(app: tauri::AppHandle) -> Result<(), String> {
                     };
 
                     if save_config(&config).is_ok() {
+                        crate::api::stream::reset_file_info_cooldown();
                         if let Some(state) = app_clone.try_state::<AppState>() {
-                            *state.api_client.lock().unwrap() = Some(api_client);
-                            let mut state_config = state.config.lock().unwrap();
+                            let mut state_config = lock_mutex(&state.config);
                             state_config.access_token = Some(token);
                             state_config.user_id = user_id;
-                            state.stream_cache.lock().unwrap().clear();
-    state.prebuffer_cache.lock().unwrap().clear();
+                            lock_mutex(&state.stream_cache).clear();
+                            lock_mutex(&state.prebuffer_cache).clear();
+                            lock_mutex(&state.lyrics_cache).clear();
                         }
 
                         let _ = app_clone.emit("auth-success", ());
@@ -151,10 +155,7 @@ pub async fn save_token(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    let device_id = state
-        .config
-        .lock()
-        .unwrap()
+    let device_id = lock_mutex(&state.config)
         .device_id
         .clone()
         .unwrap_or_else(|| "desktop".to_string());
@@ -162,14 +163,15 @@ pub async fn save_token(
         YandexApiClient::with_client(state.http_client.clone(), token.clone(), device_id);
     let account = api_client.get_account_status().await?;
 
-    let mut config = state.config.lock().unwrap();
+    let mut config = lock_mutex(&state.config);
     config.access_token = Some(token);
     config.user_id = Some(account.uid.to_string());
 
     save_config(&config)?;
-    *state.api_client.lock().unwrap() = Some(api_client);
-    state.stream_cache.lock().unwrap().clear();
-    state.prebuffer_cache.lock().unwrap().clear();
+    crate::api::stream::reset_file_info_cooldown();
+    lock_mutex(&state.stream_cache).clear();
+    lock_mutex(&state.prebuffer_cache).clear();
+    lock_mutex(&state.lyrics_cache).clear();
 
     let _ = app.emit("auth-success", ());
 
@@ -206,6 +208,13 @@ pub async fn get_account_info(state: State<'_, AppState>) -> Result<serde_json::
     let about_obj = about_json.get("result").unwrap_or(&about_json);
 
     let uid = about_obj["uid"].as_u64().or_else(|| acc["uid"].as_u64());
+    if let Some(resolved_uid) = uid {
+        let mut config = lock_mutex(&state.config);
+        if config.user_id.is_none() {
+            config.user_id = Some(resolved_uid.to_string());
+            let _ = save_config(&config);
+        }
+    }
     let login = about_obj["login"]
         .as_str()
         .or_else(|| acc["login"].as_str())
@@ -259,30 +268,20 @@ pub async fn get_stream_url(
 
     let cache_key = format!("{}:{}", clean_id, q);
     if force {
-        state.stream_cache.lock().unwrap().remove(&cache_key);
-        state.prebuffer_cache.lock().unwrap().remove(&cache_key);
+        lock_mutex(&state.stream_cache).remove(&cache_key);
+        lock_mutex(&state.prebuffer_cache).remove(&cache_key);
     }
 
     let already_cached = !force
-        && state
-            .stream_cache
-            .lock()
-            .unwrap()
+        && lock_mutex(&state.stream_cache)
             .get(&cache_key)
-            .map(|e| e.cached_at.elapsed().as_secs() < 300)
+            .map(|e| e.cached_at.elapsed().as_secs() < crate::proxy::STREAM_CACHE_TTL_SECS)
             .unwrap_or(false);
 
     if !already_cached {
         let client = client_from_state(&state)?;
         let info = client.resolve_stream_info(&clean_id, &q).await?;
-        state.stream_cache.lock().unwrap().insert(
-            cache_key,
-            crate::proxy::CachedStreamInfo {
-                info,
-                quality: q.clone(),
-                cached_at: std::time::Instant::now(),
-            },
-        );
+        crate::proxy::insert_stream_cache(&state.stream_cache, cache_key, info, &q);
     }
 
     Ok(format!(
@@ -322,6 +321,14 @@ pub async fn get_music_history(state: State<'_, AppState>) -> Result<Vec<crate::
 }
 
 #[tauri::command]
+pub async fn get_music_history_grouped(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::models::HistoryDay>, String> {
+    let client = client_from_state(&state)?;
+    client.get_music_history_grouped().await
+}
+
+#[tauri::command]
 pub async fn send_play(
     mut event: crate::api::history::PlayEventInput,
     state: State<'_, AppState>,
@@ -330,7 +337,7 @@ pub async fn send_play(
     if (event.context == "radio" || event.context == "vibe")
         && (event.radio_session_id.is_none() || event.batch_id.is_none())
     {
-        let rotor = state.rotor_session.lock().unwrap();
+        let rotor = lock_mutex(&state.rotor_session);
         if let Some(ref session) = *rotor {
             if event.radio_session_id.is_none() {
                 event.radio_session_id = Some(session.session_id.clone());
@@ -371,12 +378,15 @@ pub async fn get_wave_tracks(state: State<'_, AppState>) -> Result<serde_json::V
 }
 
 #[tauri::command]
-pub async fn start_wave_session(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+pub async fn start_wave_session(
+    seeds: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
     let client = client_from_state(&state)?;
-    let session_response = client.start_wave_session().await?;
+    let session_response = client.start_wave_session(seeds).await?;
 
     {
-        let mut rotor_session = state.rotor_session.lock().unwrap();
+        let mut rotor_session = lock_mutex(&state.rotor_session);
         *rotor_session = Some(crate::RotorSession {
             session_id: session_response.radio_session_id.clone(),
             batch_id: session_response.batch_id.clone(),
@@ -394,7 +404,7 @@ pub async fn get_next_wave_tracks(
     let client = client_from_state(&state)?;
 
     let session_id = {
-        let rotor_session = state.rotor_session.lock().unwrap();
+        let rotor_session = lock_mutex(&state.rotor_session);
         rotor_session
             .as_ref()
             .ok_or("No active rotor session")?
@@ -405,7 +415,7 @@ pub async fn get_next_wave_tracks(
     let tracks_response = client.get_next_wave_tracks(&session_id, recent_track_ids).await?;
 
     if let Some(ref batch_id) = tracks_response.batch_id {
-        let mut rotor_session = state.rotor_session.lock().unwrap();
+        let mut rotor_session = lock_mutex(&state.rotor_session);
         if let Some(ref mut session) = *rotor_session {
             session.batch_id = batch_id.clone();
         }
@@ -424,7 +434,7 @@ pub async fn send_rotor_feedback(
     let client = client_from_state(&state)?;
 
     let (session_id, batch_id) = {
-        let rotor_session = state.rotor_session.lock().unwrap();
+        let rotor_session = lock_mutex(&state.rotor_session);
         let session = rotor_session.as_ref().ok_or("No active rotor session")?;
         (session.session_id.clone(), session.batch_id.clone())
     };
@@ -446,6 +456,111 @@ pub async fn unlike_track(track_id: String, state: State<'_, AppState>) -> Resul
     client.unlike_track(uid, &track_id).await
 }
 
+async fn resolve_lyrics_cached(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+    state: &State<'_, AppState>,
+) -> Result<LyricsResult, String> {
+    let clean_id = track_id.split(':').next().unwrap_or(track_id).trim().to_string();
+    if clean_id.is_empty() {
+        return Err("Empty track ID".to_string());
+    }
+
+    let read_cached = || -> Option<LyricsResult> {
+        let guard = lock_mutex(&state.lyrics_cache);
+        guard.get(&clean_id).and_then(|entry| {
+            let ttl = if entry.result.providers.is_empty() {
+                LYRICS_EMPTY_TTL
+            } else {
+                LYRICS_CACHE_TTL
+            };
+            if entry.cached_at.elapsed() < ttl {
+                Some(entry.result.clone())
+            } else {
+                None
+            }
+        })
+    };
+
+    if let Some(cached) = read_cached() {
+        return Ok(cached);
+    }
+
+    enum InflightChoice {
+        Fetch(tokio::sync::watch::Sender<Option<Result<LyricsResult, String>>>),
+        Wait(tokio::sync::watch::Receiver<Option<Result<LyricsResult, String>>>),
+    }
+
+    let choice = {
+        let mut inflight = lock_mutex(&state.lyrics_inflight);
+        if let Some(rx) = inflight.get(&clean_id) {
+            InflightChoice::Wait(rx.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            inflight.insert(clean_id.clone(), rx);
+            InflightChoice::Fetch(tx)
+        }
+    };
+
+    match choice {
+        InflightChoice::Fetch(tx) => {
+            let res = match client_from_state(state) {
+                Ok(client) => client.get_lyrics(&clean_id, artist, title, duration_ms).await,
+                Err(e) => Err(e),
+            };
+
+            if let Ok(ref lyrics) = res {
+                let mut cache = lock_mutex(&state.lyrics_cache);
+                cache.retain(|_, v| {
+                    let ttl = if v.result.providers.is_empty() {
+                        LYRICS_EMPTY_TTL
+                    } else {
+                        LYRICS_CACHE_TTL
+                    };
+                    v.cached_at.elapsed() < ttl
+                });
+                if cache.len() >= MAX_LYRICS_CACHE_ENTRIES && !cache.contains_key(&clean_id) {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+                cache.insert(
+                    clean_id.clone(),
+                    crate::CachedLyrics {
+                        result: lyrics.clone(),
+                        cached_at: std::time::Instant::now(),
+                    },
+                );
+            }
+
+            lock_mutex(&state.lyrics_inflight).remove(&clean_id);
+            let _ = tx.send(Some(res.clone()));
+            res
+        }
+        InflightChoice::Wait(mut rx) => {
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            if let Some(res) = rx.borrow().clone() {
+                return res;
+            }
+            if let Some(cached) = read_cached() {
+                return Ok(cached);
+            }
+            let client = client_from_state(state)?;
+            client.get_lyrics(&clean_id, artist, title, duration_ms).await
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn get_lyrics(
     track_id: String,
@@ -454,13 +569,24 @@ pub async fn get_lyrics(
     duration_ms: u64,
     state: State<'_, AppState>,
 ) -> Result<LyricsResult, String> {
-    let client = client_from_state(&state)?;
-    client.get_lyrics(&track_id, &artist, &title, duration_ms).await
+    resolve_lyrics_cached(&track_id, &artist, &title, duration_ms, &state).await
+}
+
+#[tauri::command]
+pub async fn prefetch_lyrics(
+    track_id: String,
+    artist: String,
+    title: String,
+    duration_ms: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _ = resolve_lyrics_cached(&track_id, &artist, &title, duration_ms, &state).await;
+    Ok(())
 }
 
 #[tauri::command]
 pub fn check_auth(state: State<'_, AppState>) -> bool {
-    state.config.lock().unwrap().access_token.is_some()
+    lock_mutex(&state.config).access_token.is_some()
 }
 
 #[tauri::command]
@@ -517,13 +643,18 @@ pub async fn check_is_liked(track_id: String, state: State<'_, AppState>) -> Res
 
 #[tauri::command]
 pub fn logout(state: State<'_, AppState>) -> Result<(), String> {
-    let mut config = state.config.lock().unwrap();
+    let mut config = lock_mutex(&state.config);
     config.access_token = None;
     config.user_id = None;
-    *state.api_client.lock().unwrap() = None;
-    *state.rotor_session.lock().unwrap() = None;
-    state.stream_cache.lock().unwrap().clear();
-    state.prebuffer_cache.lock().unwrap().clear();
+    *lock_mutex(&state.rotor_session) = None;
+    lock_mutex(&state.stream_cache).clear();
+    lock_mutex(&state.prebuffer_cache).clear();
+    lock_mutex(&state.lyrics_cache).clear();
+    crate::api::stream::reset_file_info_cooldown();
+    #[cfg(target_os = "linux")]
+    if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
+        let _ = tx.send(crate::mpris::MprisCommand::Clear);
+    }
     save_config(&config)
 }
 
@@ -555,10 +686,27 @@ pub async fn search_albums(
 #[tauri::command]
 pub async fn get_artist_tracks(
     artist_id: String,
+    page: Option<u32>,
+    page_size: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::models::Track>, String> {
     let client = client_from_state(&state)?;
-    client.get_artist_tracks(&artist_id, 0, 100).await
+    client
+        .get_artist_tracks(&artist_id, page.unwrap_or(0), page_size.unwrap_or(50))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_artist_albums(
+    artist_id: String,
+    page: Option<u32>,
+    page_size: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::models::Album>, String> {
+    let client = client_from_state(&state)?;
+    client
+        .get_artist_albums(&artist_id, page.unwrap_or(0), page_size.unwrap_or(48))
+        .await
 }
 
 pub fn collect_system_fonts() -> Result<Vec<String>, String> {
@@ -586,7 +734,7 @@ pub fn collect_system_fonts() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 pub async fn list_system_fonts(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    if let Some(cached) = state.fonts_cache.lock().unwrap().clone() {
+    if let Some(cached) = lock_mutex(&state.fonts_cache).clone() {
         return Ok(cached);
     }
 
@@ -594,6 +742,83 @@ pub async fn list_system_fonts(state: State<'_, AppState>) -> Result<Vec<String>
         .await
         .map_err(|e| format!("Font collection failed: {}", e))??;
 
-    *state.fonts_cache.lock().unwrap() = Some(fonts.clone());
+    *lock_mutex(&state.fonts_cache) = Some(fonts.clone());
     Ok(fonts)
+}
+
+#[tauri::command]
+pub fn update_mpris_metadata(
+    track_id: String,
+    title: String,
+    artist: String,
+    art_url: Option<String>,
+    duration_ms: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
+        let _ = tx.send(crate::mpris::MprisCommand::UpdateMetadata {
+            track_id,
+            title,
+            artist,
+            art_url,
+            duration_ms,
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (track_id, title, artist, art_url, duration_ms, state);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn update_mpris_playback(is_playing: bool, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
+        let _ = tx.send(crate::mpris::MprisCommand::SetPlaying(is_playing));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (is_playing, state);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn update_mpris_position(
+    position_ms: u64,
+    seeked: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
+        let cmd = if seeked {
+            crate::mpris::MprisCommand::Seeked(position_ms)
+        } else {
+            crate::mpris::MprisCommand::SetPosition(position_ms)
+        };
+        let _ = tx.send(cmd);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (position_ms, seeked, state);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn update_mpris_volume(volume: f64, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
+        let _ = tx.send(crate::mpris::MprisCommand::SetVolume(volume / 100.0));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (volume, state);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_mpris(state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
+        let _ = tx.send(crate::mpris::MprisCommand::Clear);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+    Ok(())
 }

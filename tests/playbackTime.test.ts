@@ -28,7 +28,16 @@ test("событие текущего трека принимается", () => 
   assert.equal(isEventForTrack("111", 111), true);
 });
 
-test("до первого трека события не блокируются", () => {
-  assert.equal(isEventForTrack(undefined, "111"), true);
-  assert.equal(isEventForTrack(undefined, null), true);
+test("события без идентификатора трека отбрасываются", () => {
+  assert.equal(isEventForTrack(undefined, "111"), false);
+  assert.equal(isEventForTrack(undefined, null), false);
+  assert.equal(isEventForTrack("111", null), false);
+  assert.equal(isEventForTrack("111", undefined), false);
+  assert.equal(isEventForTrack("", "111"), false);
+});
+
+test("события при переключении трека фильтруются", () => {
+  assert.equal(isEventForTrack(undefined, "222"), false);
+  assert.equal(isEventForTrack("111", "222"), false);
+  assert.equal(isEventForTrack("222", "222"), true);
 });

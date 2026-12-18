@@ -279,6 +279,9 @@ export default function WaveView({
     {coverUrl ? (
       <img
       src={coverUrl}
+      fetchPriority="high"
+      decoding="async"
+      loading="eager"
       alt={activeTrack?.title || "Cover"}
       className="w-full h-full object-cover transition-[filter] duration-300"
       style={{ filter: `brightness(${coverBrightness}%)` }}

@@ -15,6 +15,6 @@ export function isEventForTrack(
   audioTrackId: string | undefined,
   activeTrackId: string | number | null | undefined,
 ): boolean {
-  if (!audioTrackId || activeTrackId === null || activeTrackId === undefined) return true;
+  if (!audioTrackId || activeTrackId === null || activeTrackId === undefined) return false;
   return audioTrackId === String(activeTrackId);
 }

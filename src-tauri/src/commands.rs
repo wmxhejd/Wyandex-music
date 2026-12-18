@@ -383,10 +383,18 @@ pub async fn start_wave_session(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let client = client_from_state(&state)?;
+    let generation = state
+        .rotor_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
+
     let session_response = client.start_wave_session(seeds).await?;
 
     {
         let mut rotor_session = lock_mutex(&state.rotor_session);
+        if state.rotor_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return Err("Wave session superseded".to_string());
+        }
         *rotor_session = Some(crate::RotorSession {
             session_id: session_response.radio_session_id.clone(),
             batch_id: session_response.batch_id.clone(),
@@ -414,9 +422,17 @@ pub async fn get_next_wave_tracks(
 
     let tracks_response = client.get_next_wave_tracks(&session_id, recent_track_ids).await?;
 
-    if let Some(ref batch_id) = tracks_response.batch_id {
+    {
         let mut rotor_session = lock_mutex(&state.rotor_session);
-        if let Some(ref mut session) = *rotor_session {
+        let session = rotor_session
+            .as_mut()
+            .ok_or("No active rotor session")?;
+
+        if session.session_id != session_id {
+            return Err("Wave session superseded".to_string());
+        }
+
+        if let Some(ref batch_id) = tracks_response.batch_id {
             session.batch_id = batch_id.clone();
         }
     }
@@ -646,7 +662,13 @@ pub fn logout(state: State<'_, AppState>) -> Result<(), String> {
     let mut config = lock_mutex(&state.config);
     config.access_token = None;
     config.user_id = None;
-    *lock_mutex(&state.rotor_session) = None;
+    {
+        let mut session = lock_mutex(&state.rotor_session);
+        state
+            .rotor_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *session = None;
+    }
     lock_mutex(&state.stream_cache).clear();
     lock_mutex(&state.prebuffer_cache).clear();
     lock_mutex(&state.lyrics_cache).clear();

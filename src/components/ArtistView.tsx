@@ -304,7 +304,11 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
             )}
             {onStartArtistWave && (
               <button
-                onClick={() => onStartArtistWave(info.artist.id, info.artist.name)}
+                disabled={!Number.isSafeInteger(artistId) || artistId <= 0}
+                onClick={() => {
+                  if (!Number.isSafeInteger(artistId) || artistId <= 0) return;
+                  onStartArtistWave(artistId, info.artist.name);
+                }}
                 className="bg-[#ffcc00] hover:scale-105 active:scale-95 text-black font-bold px-5 py-2.5 rounded-full inline-flex items-center space-x-2 shadow-lg transition cursor-pointer"
               >
                 <Radio className="w-4 h-4 aspect-square shrink-0" />

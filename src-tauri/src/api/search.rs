@@ -31,11 +31,7 @@ fn parse_track_item(
         .map(|arr| {
             arr.iter()
                 .map(|a| {
-                    let artist_id = match &a["id"] {
-                        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
-                        serde_json::Value::String(s) => s.parse::<u64>().unwrap_or(0),
-                        _ => 0,
-                    };
+                    let artist_id = crate::models::parse_positive_id(&a["id"]).unwrap_or_default();
                     let artist_name = a["name"]
                         .as_str()
                         .unwrap_or(default_artist.unwrap_or(""))
@@ -164,11 +160,7 @@ impl YandexApiClient {
                 items
                     .iter()
                     .filter_map(|item| {
-                        let id = match &item["id"] {
-                            serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
-                            serde_json::Value::String(s) => s.parse::<u64>().unwrap_or(0),
-                            _ => return None,
-                        };
+                        let id = crate::models::parse_positive_id(&item["id"])?;
 
                         let name = item["name"].as_str().unwrap_or("").to_string();
                         if name.is_empty() {
@@ -199,7 +191,9 @@ impl YandexApiClient {
         let result = &json["result"];
         let artist_data = &result["artist"];
         let artist = ArtistDetails {
-            id: artist_data["id"].as_u64().unwrap_or(0),
+            id: crate::models::parse_positive_id(&artist_data["id"])
+                .or_else(|| artist_id.trim().parse::<u64>().ok().filter(|id| *id > 0))
+                .ok_or_else(|| "Invalid artist identifier".to_string())?,
             name: artist_data["name"].as_str().unwrap_or("").to_string(),
             cover: artist_data["cover"]["uri"].as_str().map(|uri| ArtistCover {
                 uri: Some(uri.to_string()),
@@ -230,7 +224,7 @@ impl YandexApiClient {
                 albums
                     .iter()
                     .map(|item| Album {
-                        id: item["id"].as_u64().unwrap_or(0),
+                        id: crate::models::parse_positive_id(&item["id"]).unwrap_or_default(),
                         title: item["title"].as_str().unwrap_or("").to_string(),
                         year: item["year"].as_u64().map(|y| y as u32),
                         cover_uri: item["coverUri"].as_str().map(|s| s.to_string()),

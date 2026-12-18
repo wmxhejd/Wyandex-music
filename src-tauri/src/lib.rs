@@ -32,6 +32,7 @@ pub struct AppState {
     pub stream_client: reqwest::Client,
     pub config: Arc<Mutex<YandexConfig>>,
     pub rotor_session: Mutex<Option<RotorSession>>,
+    pub rotor_generation: std::sync::atomic::AtomicU64,
     pub fonts_cache: Mutex<Option<Vec<String>>>,
     pub stream_cache: Arc<Mutex<HashMap<String, CachedStreamInfo>>>,
     pub prebuffer_cache: Arc<Mutex<HashMap<String, PrebufferedHead>>>,
@@ -46,6 +47,14 @@ pub struct AppState {
 pub struct RotorSession {
     pub session_id: String,
     pub batch_id: String,
+}
+
+fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -78,6 +87,7 @@ pub fn run() {
         stream_client,
         config: shared_config,
         rotor_session: Mutex::new(None),
+        rotor_generation: std::sync::atomic::AtomicU64::new(0),
         fonts_cache: Mutex::new(None),
         stream_cache,
         prebuffer_cache,
@@ -88,7 +98,16 @@ pub fn run() {
         mpris_tx: Mutex::new(None),
     };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(
+        |app, _args, _cwd| {
+            show_main_window(app);
+        },
+    ));
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .manage(app_state)
@@ -138,10 +157,7 @@ pub fn run() {
                 .tooltip("Wyandexmusic")
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
+                        show_main_window(app);
                     }
                     "play_pause" => {
                         let _ = app.emit("tray-play-pause", ());
@@ -165,10 +181,7 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
+                        show_main_window(app);
                     }
                 })
                 .build(app)?;

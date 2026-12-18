@@ -40,6 +40,12 @@ interface PlayContextMeta {
   from: string;
 }
 
+interface WaveResponse {
+  sequence: Array<{ track: Track }>;
+  radioSessionId?: string;
+  batchId?: string | null;
+}
+
 interface ActivePlaySession {
   playId: string;
   track: Track;
@@ -65,6 +71,10 @@ const VIEW_AURAS: Record<Exclude<View, "wave">, { c1: string; c2: string; c3: st
   artist: { c1: "#651fff", c2: "#d500f9", c3: "#2979ff" },
   album: { c1: "#ff6d00", c2: "#ff9100", c3: "#ff1744" },
 };
+
+const WAVE_REFILL_THRESHOLD = 15;
+const PREFETCH_DELAY_MS = 600;
+const TRACK_SWITCH_INTERVAL_MS = 200;
 
 const RADIO_PLAY_CONTEXT: PlayContextMeta = {
   context: "radio",
@@ -189,6 +199,39 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
   const isDraggingVolRef = useRef(false);
   const waveFetchPromiseRef = useRef<Promise<void> | null>(null);
+  const waveGenerationRef = useRef(0);
+  const waveStartingRef = useRef(false);
+  const advanceGenerationRef = useRef(0);
+  const waitingAdvanceRef = useRef<number | null>(null);
+  const prefetchTimerRef = useRef<number | null>(null);
+  const lastTrackSwitchRef = useRef(-Infinity);
+
+  const allowTrackSwitch = useCallback(() => {
+    const now = performance.now();
+
+    if (now - lastTrackSwitchRef.current < TRACK_SWITCH_INTERVAL_MS) {
+      return false;
+    }
+
+    lastTrackSwitchRef.current = now;
+    return true;
+  }, []);
+
+  const invalidateWaveRequests = useCallback(() => {
+    waveGenerationRef.current += 1;
+    waitingAdvanceRef.current = null;
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+    advanceGenerationRef.current += 1;
+    waveFetchPromiseRef.current = null;
+    waveStartingRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    return invalidateWaveRequests;
+  }, [invalidateWaveRequests]);
   const playIntentRef = useRef(false);
   const loadingTrackRef = useRef(false);
   const trackRetryTrackIdRef = useRef<string | null>(null);
@@ -197,18 +240,26 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
   const playContextRef = useRef<PlayContextMeta>(
     initialSaved?.playContext ?? DEFAULT_PLAY_CONTEXT
   );
-  const sessionSeenIdsRef = useRef<Set<string>>(
-    new Set(initialSaved?.isWaveMode ? initialSaved.queue.map((t) => String(t.id)) : [])
+  const [sessionSeenIds] = useState(
+    () => new Set<string>(
+      initialSaved?.isWaveMode
+        ? initialSaved.queue.map((t) => String(t.id))
+        : []
+    )
   );
+  const sessionSeenIdsRef = useRef(sessionSeenIds);
   const audioRef = useRef<HTMLAudioElement>(null);
   const lastMprisPosSentRef = useRef(0);
   const lastSavedTimeRef = useRef(0);
+  const restoreAttemptRef = useRef(0);
+  const restoreLastAttemptRef = useRef(-Infinity);
   const pendingRestoreSeekRef = useRef<number | null>(
     initialSaved && initialSaved.currentTime > 0 ? initialSaved.currentTime : null
   );
   const [waveLoading, setWaveLoading] = useState(false);
   const [waveError, setWaveError] = useState("");
   const playerRef = useRef<PlayerHandle | null>(null);
+
 
   const queueRef = useRef(queue);
   queueRef.current = queue;
@@ -401,13 +452,43 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     const handleSeeked = () => {
       const activeTrack = currentTrackRef.current;
       if (!activeTrack || !isEventForTrack(audio.dataset.trackId, activeTrack.id)) return;
-      if (audio.dataset.switching === "1") return;
-      if (pendingRestoreSeekRef.current !== null && !playIntentRef.current) return;
 
-      pendingRestoreSeekRef.current = null;
+      const target = pendingRestoreSeekRef.current;
+
+      if (target !== null) {
+        const dur = resolveDuration(audio.duration, activeTrack.durationMs);
+        const clamped = dur > 0
+          ? Math.min(target, Math.max(0, dur - 0.5))
+          : target;
+
+        if (audio.seeking || Math.abs(audio.currentTime - clamped) > 1.5) {
+          return;
+        }
+
+        if (!playIntentRef.current) return;
+
+        pendingRestoreSeekRef.current = null;
+        restoreAttemptRef.current = 0;
+        restoreLastAttemptRef.current = -Infinity;
+
+        setCurrentTime(audio.currentTime);
+        setDuration(dur);
+        persistSnapshot(audio.currentTime);
+
+        invoke("update_mpris_position", {
+          positionMs: Math.round(audio.currentTime * 1000),
+          seeked: true,
+        }).catch(() => {});
+
+        return;
+      }
+
+      if (audio.dataset.switching === "1") return;
+
       setCurrentTime(audio.currentTime);
       setDuration(resolveDuration(audio.duration, activeTrack.durationMs));
       persistSnapshot(audio.currentTime);
+
       invoke("update_mpris_position", {
         positionMs: Math.round(audio.currentTime * 1000),
         seeked: true,
@@ -439,31 +520,58 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     const applyPendingRestoreSeek = () => {
       const activeTrack = currentTrackRef.current;
       if (!activeTrack || !isEventForTrack(audio.dataset.trackId, activeTrack.id)) return;
-      if (pendingRestoreSeekRef.current === null || !playIntentRef.current) return;
-
-      const resolvedDur = resolveDuration(audio.duration, activeTrack.durationMs);
-      setDuration(resolvedDur);
 
       const target = pendingRestoreSeekRef.current;
-      const clamped = resolvedDur > 0 ? Math.min(target, Math.max(0, resolvedDur - 0.5)) : target;
+      if (target === null) return;
+      if (audio.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+      if (audio.seeking) return;
 
-      ensureAudioKeepalive();
-      if (audio.readyState >= 1) {
-        try {
-          if (Math.abs(audio.currentTime - clamped) >= 1.5) {
-            audio.currentTime = clamped;
-          }
-        } catch {}
-      }
+      const resolvedDur = resolveDuration(audio.duration, activeTrack.durationMs);
+      const clamped = resolvedDur > 0
+        ? Math.min(target, Math.max(0, resolvedDur - 0.5))
+        : target;
 
-      if (clamped < 1 || (audio.readyState >= 2 && Math.abs(audio.currentTime - clamped) < 2.0)) {
+      setDuration(resolvedDur);
+
+      const difference = Math.abs(audio.currentTime - clamped);
+
+      if (difference <= 0.35) {
+        if (!playIntentRef.current) return;
+
         pendingRestoreSeekRef.current = null;
+        restoreAttemptRef.current = 0;
+        restoreLastAttemptRef.current = -Infinity;
+
         setCurrentTime(audio.currentTime);
+
         invoke("update_mpris_position", {
           positionMs: Math.round(audio.currentTime * 1000),
           seeked: true,
         }).catch(() => {});
+
+        return;
       }
+
+      const now = performance.now();
+
+      if (now - restoreLastAttemptRef.current < 120) return;
+
+      if (!playIntentRef.current && restoreAttemptRef.current >= 1) return;
+
+      if (restoreAttemptRef.current >= 4) {
+        if (playIntentRef.current && !audio.paused) {
+          pendingRestoreSeekRef.current = null;
+          setCurrentTime(audio.currentTime);
+        }
+        return;
+      }
+
+      restoreAttemptRef.current += 1;
+      restoreLastAttemptRef.current = now;
+
+      try {
+        audio.currentTime = clamped;
+      } catch {}
     };
 
     const handleLoadedMetadata = () => {
@@ -474,15 +582,13 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       setDuration(resolvedDur);
 
       if (pendingRestoreSeekRef.current !== null) {
-        if (playIntentRef.current) {
-          applyPendingRestoreSeek();
-        }
+        restoreAttemptRef.current = 0;
+        restoreLastAttemptRef.current = -Infinity;
         return;
       }
 
       setCurrentTime(audio.currentTime);
     };
-
 
     const handleTime = () => {
       const activeTrack = currentTrackRef.current;
@@ -490,7 +596,13 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
       if (!isEventForTrack(audio.dataset.trackId, activeTrack.id)) return;
       if (audio.dataset.switching === "1") return;
-      if (pendingRestoreSeekRef.current !== null) return;
+
+      if (pendingRestoreSeekRef.current !== null) {
+        if (playIntentRef.current && !audio.paused) {
+          applyPendingRestoreSeek();
+        }
+        if (pendingRestoreSeekRef.current !== null) return;
+      }
 
       setCurrentTime(audio.currentTime);
       setDuration(resolveDuration(audio.duration, activeTrack.durationMs));
@@ -592,74 +704,154 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
   }, [dispatchPlay, finishActivePlaySession, getSessionPlayedSeconds, startNewPlaySession, playbackSourceTitle]);
 
   const replenishWaveQueue = useCallback(async (activeTrack?: Track) => {
+    if (waveStartingRef.current) return;
     if (waveFetchPromiseRef.current) {
       return waveFetchPromiseRef.current;
     }
 
+    const generation = waveGenerationRef.current;
+    const isCurrent = () => generation === waveGenerationRef.current;
+    const trackId = activeTrack?.id ?? waveTrackRef.current?.id;
+
     const promise = (async () => {
       try {
-        const trackId = activeTrack ? String(activeTrack.id) : (waveTrackRef.current ? String(waveTrackRef.current.id) : "");
-        let batch: Track[] = [];
+        let response: WaveResponse;
+
         try {
-          const response = await invoke<any>("get_next_wave_tracks", {
-            recentTrackIds: trackId ? [trackId] : [],
+          response = await invoke<WaveResponse>("get_next_wave_tracks", {
+            recentTrackIds: trackId ? [String(trackId)] : [],
           });
-          batch = response.sequence ? response.sequence.map((item: any) => item.track) : [];
-        } catch {
-          const restarted = await invoke<any>("start_wave_session", { seeds: waveSeedsRef.current });
-          batch = restarted.sequence ? restarted.sequence.map((item: any) => item.track) : [];
+        } catch (error) {
+          if (!isCurrent()) return;
+          if (!String(error).includes("No active rotor session")) {
+            throw error;
+          }
+
+          response = await invoke<WaveResponse>("start_wave_session", {
+            seeds: waveSeedsRef.current,
+          });
         }
 
-        if (batch.length > 0) {
-          if (sessionSeenIdsRef.current.size > 500) {
-            sessionSeenIdsRef.current.clear();
-          }
-          let fresh = batch.filter((t: Track) => !sessionSeenIdsRef.current.has(String(t.id)));
-          if (fresh.length === 0) {
-            sessionSeenIdsRef.current.clear();
-            fresh = batch.filter((t: Track) => !activeTrack || String(t.id) !== String(activeTrack.id));
-            if (fresh.length === 0) fresh = batch;
-          }
-          fresh.forEach((t: Track) => sessionSeenIdsRef.current.add(String(t.id)));
+        if (!isCurrent()) return;
 
-          waveQueueRef.current = [...waveQueueRef.current, ...fresh];
-          setWaveQueue([...waveQueueRef.current]);
-          if (isWaveModeRef.current) {
-            setQueue([...waveQueueRef.current]);
+        const batch = response.sequence.map(({ track }) => track);
+        if (batch.length === 0) return;
+
+        const seen = sessionSeenIdsRef.current;
+
+        if (seen.size > 500) {
+          seen.clear();
+          for (const track of waveQueueRef.current.slice(-50)) {
+            seen.add(String(track.id));
           }
         }
-      } catch (err) {
-        console.error(err);
-      } finally {
-        waveFetchPromiseRef.current = null;
+
+        const unique = new Map<string, Track>();
+
+        for (const track of batch) {
+          const id = String(track.id);
+          if (id !== String(trackId)) {
+            unique.set(id, track);
+          }
+        }
+
+        let fresh = [...unique.values()].filter(
+          (track) => !seen.has(String(track.id))
+        );
+
+        if (fresh.length === 0) {
+          fresh = [...unique.values()];
+        }
+
+        if (fresh.length === 0) return;
+
+        for (const track of fresh) {
+          seen.add(String(track.id));
+        }
+
+        const updated = [...waveQueueRef.current, ...fresh];
+        waveQueueRef.current = updated;
+        setWaveQueue(updated);
+
+        if (isWaveModeRef.current) {
+          queueRef.current = updated;
+          setQueue(updated);
+        }
+      } catch (error) {
+        if (isCurrent()) {
+          console.error("Wave queue update failed:", error);
+        }
       }
     })();
 
     waveFetchPromiseRef.current = promise;
-    return promise;
-  }, []);
 
-  const prefetchUpcoming = useCallback((list: Track[], baseIdx: number) => {
-    const q = localStorage.getItem("wyandexmusic_audio_quality") || "lossless";
-    [list[baseIdx + 1], list[baseIdx + 2]].forEach((t) => {
-      if (!t) return;
-      if (t.coverUri) {
-        const img = new Image();
-        img.src = coverUrlOf(t.coverUri, 600) ?? "";
+    try {
+      await promise;
+    } finally {
+      if (waveFetchPromiseRef.current === promise) {
+        waveFetchPromiseRef.current = null;
       }
-      invoke("prefetch_track", { trackId: t.id, quality: q }).catch((err) => {
-        console.error("prefetch_track failed:", err);
+    }
+  }, []);
+  const prefetchUpcoming = useCallback((list: Track[], baseIdx: number) => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+
+    const selected = list[baseIdx];
+    if (!selected) return;
+
+    const generation = waveGenerationRef.current;
+
+    prefetchTimerRef.current = window.setTimeout(() => {
+      prefetchTimerRef.current = null;
+
+      if (generation !== waveGenerationRef.current) return;
+      if (String(currentTrackRef.current?.id) !== String(selected.id)) return;
+
+      const activeList = isWaveModeRef.current
+        ? waveQueueRef.current
+        : queueRef.current;
+
+      const activeIndex = isWaveModeRef.current
+        ? waveIndexRef.current
+        : queueIndexRef.current;
+
+      const next = activeList[activeIndex + 1];
+
+      if (!next) return;
+      if (String(next.id) === String(selected.id)) return;
+
+      const quality =
+        localStorage.getItem("wyandexmusic_audio_quality") || "lossless";
+
+      const cover = coverUrlOf(next.coverUri, 600);
+
+      if (cover) {
+        const image = new Image();
+        image.decoding = "async";
+        image.fetchPriority = "low";
+        image.src = cover;
+      }
+
+      void invoke("prefetch_track", {
+        trackId: next.id,
+        quality,
+      }).catch((error) => {
+        console.error("Audio prefetch failed:", error);
       });
-      const artist = t.artists?.map((a) => a.name).join(", ") || "";
-      invoke("prefetch_lyrics", {
-        trackId: String(t.id),
-        artist,
-        title: t.title,
-        durationMs: t.durationMs || 0,
-      }).catch((err) => {
-        console.error("prefetch_lyrics failed:", err);
+
+      void invoke("prefetch_lyrics", {
+        trackId: String(next.id),
+        artist: next.artists?.map((artist) => artist.name).join(", ") || "",
+        title: next.title,
+        durationMs: next.durationMs || 0,
+      }).catch((error) => {
+        console.error("Lyrics prefetch failed:", error);
       });
-    });
+    }, PREFETCH_DELAY_MS);
   }, []);
 
   const recordTrackToHistory = (track: Track) => {
@@ -680,11 +872,20 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     forcedIndex?: number,
     contextMeta?: PlayContextMeta
   ) => {
-    if (!fromQueue) return;
+    if (!fromQueue || fromQueue.length === 0) return;
+    waitingAdvanceRef.current = null;
 
-    const resolvedMeta = fromWave
-      ? RADIO_PLAY_CONTEXT
-      : (contextMeta || DEFAULT_PLAY_CONTEXT);
+    advanceGenerationRef.current += 1;
+
+    if (!fromWave || waveStartingRef.current) {
+      invalidateWaveRequests();
+    }
+
+    setWaveLoading(false);
+    setWaveError("");
+
+    const resolvedMeta =
+      contextMeta ?? (fromWave ? RADIO_PLAY_CONTEXT : DEFAULT_PLAY_CONTEXT);
     playContextRef.current = resolvedMeta;
 
     const targetIndex = forcedIndex !== undefined
@@ -693,12 +894,12 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
     pendingRestoreSeekRef.current = null;
     ensureAudioKeepalive();
-    pendingRestoreSeekRef.current = null;
     playIntentRef.current = true;
     consecutiveErrorsRef.current = 0;
     trackRetryTrackIdRef.current = null;
     setCurrentTrack(track);
     setIsPlaying(true);
+    isWaveModeRef.current = fromWave;
     setIsWaveMode(fromWave);
     setCurrentTime(0);
     setDuration(track.durationMs > 0 ? track.durationMs / 1000 : 0);
@@ -708,8 +909,6 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
     recordTrackToHistory(track);
     startNewPlaySession(track, resolvedMeta);
-
-    ensureAudioKeepalive();
 
     if (fromWave) {
       waveTrackRef.current = track;
@@ -722,7 +921,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       }).catch((err) => { console.error("send_rotor_feedback failed:", err); });
 
       const remaining = fromQueue.length - (waveIndexRef.current + 1);
-      if (remaining <= 5) {
+      if (remaining <= WAVE_REFILL_THRESHOLD) {
         replenishWaveQueue(track);
       }
     }
@@ -736,102 +935,118 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     sourceLabel?: string | null,
     fallbackQueue?: Track[]
   ) => {
-    const resolvedSeeds = seeds && seeds.length > 0 ? seeds : ["user:onyourwave"];
-    waveSeedsRef.current = resolvedSeeds;
-    const activeSeed = resolvedSeeds[0];
+    invalidateWaveRequests();
+
+    const generation = waveGenerationRef.current;
+    const isCurrent = () => generation === waveGenerationRef.current;
+    const resolvedSeeds = seeds?.length ? [...seeds] : ["user:onyourwave"];
+
+    waveStartingRef.current = true;
+
+    setWaveLoading(true);
+    setWaveError("");
+
     const meta: PlayContextMeta = {
       context: "radio",
-      contextItem: activeSeed,
-      from: initialTrack ? "desktop-artist_screen-radio-track" : "desktop-main_screen-radio-default",
+      contextItem: resolvedSeeds[0],
+      from: initialTrack
+        ? "desktop-artist_screen-radio-track"
+        : "desktop-main_screen-radio-default",
     };
 
     try {
-      setWaveError("");
-      sessionSeenIdsRef.current.clear();
-
-      if (initialTrack) {
-        sessionSeenIdsRef.current.add(String(initialTrack.id));
-        const seedQueue = [initialTrack];
-        waveQueueRef.current = seedQueue;
-        waveIndexRef.current = 0;
-        waveTrackRef.current = initialTrack;
-        setWaveQueue(seedQueue);
-        handlePlayTrack(initialTrack, seedQueue, true, sourceLabel || null, 0, meta);
-      } else {
-        setWaveLoading(true);
-      }
-
-      const sessionResponse = await invoke<any>("start_wave_session", {
-        seeds: seeds && seeds.length > 0 ? seeds : null,
+      const response = await invoke<WaveResponse>("start_wave_session", {
+        seeds: resolvedSeeds,
       });
 
-      const fetched: Track[] = sessionResponse.sequence
-        ? sessionResponse.sequence.map((item: any) => item.track)
-        : [];
+      if (!isCurrent()) return;
 
-      const filtered = initialTrack
-        ? fetched.filter((t) => String(t.id) !== String(initialTrack.id))
-        : fetched;
-
-      filtered.forEach((t) => sessionSeenIdsRef.current.add(String(t.id)));
+      const unique = new Map<string, Track>();
 
       if (initialTrack) {
-        if (String(currentTrackRef.current?.id) !== String(initialTrack.id)) {
-          return;
-        }
-        const combined = [initialTrack, ...filtered];
-        waveQueueRef.current = combined;
-        setWaveQueue(combined);
-        if (isWaveModeRef.current) {
-          setQueue(combined);
-        }
-        prefetchUpcoming(combined, 0);
-      } else {
-        waveQueueRef.current = filtered;
-        waveIndexRef.current = 0;
-        setWaveQueue(filtered);
-        setWaveLoading(false);
+        unique.set(String(initialTrack.id), initialTrack);
+      }
 
-        if (filtered.length > 0) {
-          waveTrackRef.current = filtered[0];
-          handlePlayTrack(filtered[0], filtered, true, sourceLabel || null, 0, meta);
+      for (const { track } of response.sequence) {
+        const id = String(track.id);
+        if (!unique.has(id)) {
+          unique.set(id, track);
         }
       }
-    } catch (err) {
-      setWaveLoading(false);
+
+      const tracks = [...unique.values()];
+
+      if (tracks.length === 0) {
+        throw new Error("Empty wave response");
+      }
+
+      waveSeedsRef.current = resolvedSeeds;
+      sessionSeenIdsRef.current = new Set(unique.keys());
+      waveQueueRef.current = tracks;
+      waveIndexRef.current = 0;
+      waveTrackRef.current = tracks[0];
+      waveStartingRef.current = false;
+
+      setWaveQueue(tracks);
+
+      handlePlayTrack(
+        tracks[0],
+        tracks,
+        true,
+        sourceLabel ?? null,
+        0,
+        meta
+      );
+    } catch (error) {
+      if (!isCurrent()) return;
+
+      waveStartingRef.current = false;
+
+      if (String(error).includes("Wave session superseded")) {
+        return;
+      }
+
+      console.error("Wave startup failed:", error);
+
       if (initialTrack) {
-        if (fallbackQueue && fallbackQueue.length > 1) {
-          const rest = fallbackQueue.filter((t) => String(t.id) !== String(initialTrack.id));
-          const merged = [initialTrack, ...rest];
-          waveQueueRef.current = merged;
-          setWaveQueue(merged);
-          setQueue(merged);
-        }
+        const rest = (fallbackQueue ?? []).filter(
+          (track) => String(track.id) !== String(initialTrack.id)
+        );
+
+        handlePlayTrack(
+          initialTrack,
+          [initialTrack, ...rest],
+          false,
+          sourceLabel ?? null,
+          0,
+          DEFAULT_PLAY_CONTEXT
+        );
       } else {
         setWaveError("Не удалось запустить волну");
       }
+    } finally {
+      if (isCurrent()) {
+        waveStartingRef.current = false;
+        setWaveLoading(false);
+      }
     }
-  }, []);
+  }, [invalidateWaveRequests]);
 
   const handleDropToWave = () => {
-    setPlaybackSourceTitle(null);
-    setIsWaveMode(true);
     setCurrentView("wave");
-    startWaveSession();
+    void startWaveSession();
   };
-
   const handlePlayPause = useCallback(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
-    if (loadingTrackRef.current) {
-      const next = !playIntentRef.current;
-      playIntentRef.current = next;
-      setIsPlaying(next);
+    if (loadingTrackRef.current && playIntentRef.current) {
+      playIntentRef.current = false;
+      setIsPlaying(false);
       return;
     }
 
-    if (!audio.paused && !audio.ended) {
+    if (!audio.paused && !audio.ended && !loadingTrackRef.current) {
       playIntentRef.current = false;
       setIsPlaying(false);
       audio.pause();
@@ -841,32 +1056,61 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     ensureAudioKeepalive();
     playIntentRef.current = true;
     setIsPlaying(true);
+
     if (!playSessionRef.current && currentTrackRef.current) {
       startNewPlaySession(currentTrackRef.current, playContextRef.current);
       const activeList = isWaveModeRef.current ? waveQueueRef.current : queueRef.current;
       const activeIdx = isWaveModeRef.current ? waveIndexRef.current : queueIndexRef.current;
       prefetchUpcoming(activeList, activeIdx);
     }
-    if (!audio.currentSrc || audio.error || audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE || audio.readyState === 0) {
+
+    if (loadingTrackRef.current) return;
+
+    const hasSource = Boolean(audio.getAttribute("src"));
+    const hasError = Boolean(audio.error);
+    const noSource = audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE;
+
+    if (!hasSource || hasError || noSource) {
       playerRef.current?.retryLoad(true);
       return;
     }
-    if (pendingRestoreSeekRef.current !== null && audio.readyState >= 1) {
+
+    if (
+      pendingRestoreSeekRef.current !== null &&
+      audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      !audio.seeking
+    ) {
       const target = pendingRestoreSeekRef.current;
       const dur = resolveDuration(audio.duration, currentTrackRef.current?.durationMs ?? 0);
       const clamped = dur > 0 ? Math.min(target, Math.max(0, dur - 0.5)) : target;
-      try {
-        audio.currentTime = clamped;
-      } catch {}
-    }
-    audio.play().catch((err) => {
-      if (err?.name !== "AbortError") {
-        playerRef.current?.retryLoad(true);
-      }
-    });
-  }, []);
 
-  const handleNextTrack = useCallback(async (isManual = true) => {
+      if (Math.abs(audio.currentTime - clamped) > 0.25) {
+        restoreAttemptRef.current = 1;
+        restoreLastAttemptRef.current = performance.now();
+
+        try {
+          audio.currentTime = clamped;
+        } catch {}
+      }
+    }
+
+    const requestedTrackId = currentTrackRef.current?.id;
+    const requestedSource = audio.getAttribute("src");
+
+    audio.play().catch((err) => {
+      if (err?.name === "AbortError") return;
+      if (!playIntentRef.current || loadingTrackRef.current) return;
+      if (requestedTrackId !== currentTrackRef.current?.id) return;
+      if (requestedSource !== audio.getAttribute("src")) return;
+      playerRef.current?.retryLoad(true);
+    });
+  }, [prefetchUpcoming, startNewPlaySession]);
+
+  const advanceTrack = useCallback(async (reason: "skip" | "finish" | "dislike" | "error") => {
+    if (waveStartingRef.current) return;
+    if (waitingAdvanceRef.current !== null) return;
+    const advanceGeneration = ++advanceGenerationRef.current;
+    const waveGeneration = waveGenerationRef.current;
     const currentQ = queueRef.current;
     const currentIdx = queueIndexRef.current;
     const activeTrack = currentTrackRef.current;
@@ -875,14 +1119,14 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
     if (activeTrack) {
       const playedSeconds = audioRef.current ? audioRef.current.currentTime : 0;
-      if (isWaveModeRef.current) {
+      if (isWaveModeRef.current && reason !== "error") {
         invoke("send_rotor_feedback", {
-          eventType: isManual ? "skip" : "trackFinished",
+          eventType: reason === "finish" ? "trackFinished" : reason,
           trackId: String(activeTrack.id),
           playedSeconds,
         }).catch((err) => { console.error("send_rotor_feedback failed:", err); });
       }
-      finishActivePlaySession(isManual ? "skip" : "finish", playedSeconds);
+      finishActivePlaySession(reason === "error" ? "other_track" : reason, playedSeconds);
     }
 
     let nextIndex: number;
@@ -901,15 +1145,38 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
         nextIndex = currentIdx + 1;
 
         const remaining = waveQueueRef.current.length - (nextIndex + 1);
-        if (remaining <= 5) {
+        if (remaining <= WAVE_REFILL_THRESHOLD) {
           replenishWaveQueue(activeTrack || undefined);
         }
 
         if (nextIndex >= waveQueueRef.current.length) {
           setWaveLoading(true);
-          await replenishWaveQueue(activeTrack || undefined);
+          waitingAdvanceRef.current = advanceGeneration;
+
+
+          try {
+            await replenishWaveQueue(activeTrack || undefined);
+          } finally {
+            if (waitingAdvanceRef.current === advanceGeneration) {
+              waitingAdvanceRef.current = null;
+            }
+          }
+
+
+
+          if (
+            advanceGeneration !== advanceGenerationRef.current ||
+            waveGeneration !== waveGenerationRef.current ||
+            !isWaveModeRef.current
+          ) {
+            return;
+          }
+
           setWaveLoading(false);
           if (nextIndex >= waveQueueRef.current.length) {
+            playIntentRef.current = false;
+            setIsPlaying(false);
+            setWaveError("Не удалось получить следующие треки");
             return;
           }
         }
@@ -933,7 +1200,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     setDuration(nextTrack.durationMs > 0 ? nextTrack.durationMs / 1000 : 0);
     recordTrackToHistory(nextTrack);
 
-    const activeMeta = isWaveModeRef.current ? RADIO_PLAY_CONTEXT : playContextRef.current;
+    const activeMeta = playContextRef.current;
     startNewPlaySession(nextTrack, activeMeta);
 
     if (isWaveModeRef.current) {
@@ -950,23 +1217,20 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     prefetchUpcoming(currentList, nextIndex);
   }, [finishActivePlaySession, replenishWaveQueue, startNewPlaySession]);
 
+  const handleNextTrack = useCallback((isManual = true) => {
+    if (isManual && !allowTrackSwitch()) return;
+    return advanceTrack(isManual ? "skip" : "finish");
+  }, [advanceTrack, allowTrackSwitch]);
+
   const handleDislikeTrack = useCallback(() => {
-    const activeTrack = currentTrackRef.current;
-    if (activeTrack) {
-      const playedSeconds = audioRef.current ? audioRef.current.currentTime : 0;
-      if (isWaveModeRef.current) {
-        invoke("send_rotor_feedback", {
-          eventType: "dislike",
-          trackId: String(activeTrack.id),
-          playedSeconds,
-        }).catch((err) => { console.error("send_rotor_feedback failed:", err); });
-      }
-      finishActivePlaySession("dislike", playedSeconds);
-    }
-    handleNextTrack(true);
-  }, [finishActivePlaySession, handleNextTrack]);
+    return advanceTrack("dislike");
+  }, [advanceTrack]);
 
   const handlePrevTrack = useCallback(() => {
+    if (waveStartingRef.current || !allowTrackSwitch()) return;
+    waitingAdvanceRef.current = null;
+    advanceGenerationRef.current += 1;
+    setWaveLoading(false);
     const currentQ = isWaveModeRef.current ? waveQueueRef.current : queueRef.current;
     const currentIdx = isWaveModeRef.current ? waveIndexRef.current : queueIndexRef.current;
 
@@ -985,6 +1249,8 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     const prevIndex = currentIdx === 0 ? currentQ.length - 1 : currentIdx - 1;
     const prevTrack = currentQ[prevIndex];
     if (!prevTrack) return;
+    pendingRestoreSeekRef.current = null;
+    ensureAudioKeepalive();
 
     playIntentRef.current = true;
     consecutiveErrorsRef.current = 0;
@@ -996,7 +1262,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     setDuration(prevTrack.durationMs > 0 ? prevTrack.durationMs / 1000 : 0);
     recordTrackToHistory(prevTrack);
 
-    const activeMeta = isWaveModeRef.current ? RADIO_PLAY_CONTEXT : playContextRef.current;
+    const activeMeta = playContextRef.current;
     startNewPlaySession(prevTrack, activeMeta);
 
     if (isWaveModeRef.current) {
@@ -1004,7 +1270,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       waveTrackRef.current = prevTrack;
     }
     prefetchUpcoming(currentQ, prevIndex);
-  }, [finishActivePlaySession, startNewPlaySession]);
+  }, [allowTrackSwitch, finishActivePlaySession, prefetchUpcoming, startNewPlaySession]);
 
   const handleSeekSeconds = (secs: number) => {
     pendingRestoreSeekRef.current = null;
@@ -1381,12 +1647,12 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     }
     consecutiveErrorsRef.current += 1;
     if (queueRef.current.length > 1 && consecutiveErrorsRef.current < 3) {
-      handleNextTrack(false);
+      void advanceTrack("error");
     } else {
       playIntentRef.current = false;
       setIsPlaying(false);
     }
-  }, [handleNextTrack]);
+  }, [advanceTrack]);
 
   const handleArtistClick = (artistId: number) => {
     setViewHistory((prev) => [...prev, { view: currentView, expanded: isPlayerExpanded }]);
@@ -1415,11 +1681,17 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
   return (
     <TrackActionsProvider value={trackActionsValue}>
+
     <div className="flex h-screen w-screen bg-[#07070a] overflow-hidden select-none relative">
     <audio
     ref={audioRef}
     id="main-audio"
-    onPlay={() => setIsPlaying(true)}
+    preload="auto"
+    onPlay={() => {
+      const el = audioRef.current;
+      if (!el || !isEventForTrack(el.dataset.trackId, currentTrackRef.current?.id)) return;
+      setIsPlaying(true);
+    }}
     onPause={() => {
       const el = audioRef.current;
       if (!el || el.ended || el.dataset.switching === "1") return;
@@ -1502,9 +1774,9 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       onOpenExpanded={() => playerRef.current?.openExpanded()}
       isLoading={waveLoading}
       error={waveError}
-      onRetry={startWaveSession}
+      onRetry={() => void startWaveSession()}
       onArtistClick={handleArtistClick}
-      onStartWaveSession={startWaveSession}
+      onStartWaveSession={() => void startWaveSession()}
       onOpenQueue={() => setIsQueueOpen(true)}
       onTrackContextMenu={(e) => {
         if (currentTrack) {

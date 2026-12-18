@@ -16,9 +16,289 @@ const MAX_STREAM_CACHE_ENTRIES: usize = 128;
 const MAX_CHUNK_BYTES: u64 = 1_048_576;
 const PREBUFFER_BYTES: u64 = 1_572_864;
 const MAX_PREBUFFER_ENTRIES: usize = 6;
+const MAX_SHARED_AUDIO_BYTES: u64 = 16 * 1024 * 1024;
+const SHARED_READ_BYTES: usize = 64 * 1024;
+const MAX_SHARED_SEEK_AHEAD: u64 = 1024 * 1024;
+
+#[derive(Clone)]
+struct SharedAudioBuffer {
+    data: tokio::sync::watch::Receiver<Vec<u8>>,
+    total: u64,
+    mime: &'static str,
+    identity: Arc<()>,
+}
+
+struct SharedAudioWriter {
+    sender: tokio::sync::watch::Sender<Vec<u8>>,
+    limit: usize,
+}
+
+impl tokio::io::AsyncWrite for SharedAudioWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.sender.is_closed() {
+            return std::task::Poll::Ready(Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "Audio buffer released",
+                )
+            ));
+        }
+
+        let previous = self.sender.borrow().len();
+
+        if buf.len() > self.limit.saturating_sub(previous) {
+            return std::task::Poll::Ready(Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Unexpected audio length",
+                )
+            ));
+        }
+
+        self.sender.send_modify(|data| {
+            data.extend_from_slice(buf);
+        });
+
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn shared_audio_range(
+    total: u64,
+    range: Option<(u64, Option<u64>)>,
+) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+
+    let start = range.map(|r| r.0).unwrap_or(0);
+    let end = range
+        .and_then(|r| r.1)
+        .unwrap_or(total - 1)
+        .min(total - 1);
+
+    if start >= total || end < start {
+        return None;
+    }
+
+    Some((start, end))
+}
+
+fn shared_seek_available(start: u64, available: u64) -> bool {
+    start <= available.saturating_add(MAX_SHARED_SEEK_AHEAD)
+}
+
+async fn serve_shared_audio(
+    socket: &mut (impl AsyncWriteExt + Unpin),
+    mut shared: SharedAudioBuffer,
+    range: Option<(u64, Option<u64>)>,
+) -> Result<(), String> {
+    let total = shared.total;
+
+    let Some((start, end)) = shared_audio_range(total, range) else {
+        let headers = [("Content-Range", format!("bytes */{}", total))];
+        let _ = write_response(
+            socket,
+            "416 Range Not Satisfiable",
+            &headers,
+            b"",
+        ).await;
+        return Ok(());
+    };
+
+    let status = if range.is_some() {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
+
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n",
+        status,
+        shared.mime,
+        end - start + 1
+    );
+
+    if range.is_some() {
+        head.push_str(&format!(
+            "Content-Range: bytes {}-{}/{}\r\n",
+            start, end, total
+        ));
+    }
+
+    head.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n");
+
+    if socket.write_all(head.as_bytes()).await.is_err() {
+        return Ok(());
+    }
+
+    let mut offset = start as usize;
+    let finish = end as usize + 1;
+
+    while offset < finish {
+        let block = {
+            let data = shared.data.borrow_and_update();
+
+            if offset < data.len() {
+                let stop = data.len()
+                    .min(finish)
+                    .min(offset + SHARED_READ_BYTES);
+
+                Some(data[offset..stop].to_vec())
+            } else {
+                None
+            }
+        };
+
+        if let Some(bytes) = block {
+            if socket.write_all(&bytes).await.is_err() {
+                return Ok(());
+            }
+
+            offset += bytes.len();
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                shared.data.changed(),
+            ).await {
+                Ok(Ok(())) => {}
+                _ => return Err("Audio buffer unavailable".to_string()),
+            }
+        }
+    }
+
+    let _ = socket.flush().await;
+    Ok(())
+}
+
+fn attach_shared_audio(
+    ctx: &ProxyContext,
+    cache_key: &str,
+    info: &FileInfoResult,
+    mime: &'static str,
+    total: u64,
+    response: reqwest::Response,
+) -> Result<SharedAudioBuffer, reqwest::Response> {
+    if total == 0 || total > MAX_SHARED_AUDIO_BYTES {
+        return Err(response);
+    }
+
+    let (sender, receiver) = tokio::sync::watch::channel(
+        Vec::with_capacity(total as usize)
+    );
+
+    let identity = Arc::new(());
+
+    let shared = SharedAudioBuffer {
+        data: receiver,
+        total,
+        mime,
+        identity: Arc::clone(&identity),
+    };
+
+    {
+        let mut guard = crate::lock_mutex(&ctx.stream_cache);
+
+        let valid = guard.get(cache_key).is_some_and(|entry| {
+            entry.cached_at.elapsed() < CACHE_TTL
+                && entry.info.urls == info.urls
+                && entry.info.codec == info.codec
+                && entry.info.transport == info.transport
+                && entry.info.key == info.key
+        });
+
+        if !valid {
+            return Err(response);
+        }
+
+        if let Some(existing) = guard
+            .get(cache_key)
+            .and_then(|entry| entry.shared_audio.clone())
+        {
+            return Ok(existing);
+        }
+
+        for entry in guard.values_mut() {
+            entry.shared_audio = None;
+        }
+
+        if let Some(entry) = guard.get_mut(cache_key) {
+            entry.shared_audio = Some(shared.clone());
+        } else {
+            return Err(response);
+        }
+    }
+
+    let key = if info.transport == "encraw" {
+        info.key.clone()
+    } else {
+        None
+    };
+
+    let cleanup_cache = Arc::clone(&ctx.stream_cache);
+    let cleanup_key = cache_key.to_string();
+    let cancellation = sender.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let mut output = SharedAudioWriter {
+            sender,
+            limit: total as usize,
+        };
+
+        let result = tokio::select! {
+            _ = cancellation.closed() => false,
+            result = tokio::time::timeout(
+                Duration::from_secs(120),
+                stream_cdn_body(
+                    &mut output,
+                    response,
+                    key.as_deref(),
+                    0,
+                    0,
+                )
+            ) => matches!(result, Ok(Ok(()))),
+        };
+
+        let received = output.sender.borrow().len();
+        let complete = result && received == total as usize;
+
+        if !complete {
+            let mut guard = crate::lock_mutex(&cleanup_cache);
+
+            if let Some(entry) = guard.get_mut(&cleanup_key) {
+                if entry.shared_audio.as_ref().is_some_and(
+                    |item| Arc::ptr_eq(&item.identity, &identity)
+                ) {
+                    entry.shared_audio = None;
+                }
+            }
+        }
+    });
+
+    Ok(shared)
+}
 
 #[derive(Clone)]
 pub struct CachedStreamInfo {
+    shared_audio: Option<SharedAudioBuffer>,
     pub info: FileInfoResult,
     pub quality: String,
     pub cached_at: Instant,
@@ -137,6 +417,7 @@ pub fn insert_stream_cache(
     guard.insert(
         key,
         CachedStreamInfo {
+            shared_audio: None,
             info,
             quality: quality.to_string(),
             cached_at: Instant::now(),
@@ -401,6 +682,32 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
 
     let parsed_range = range_hdr.as_deref().and_then(parse_range_header);
 
+    if method.eq_ignore_ascii_case("GET")
+        && (range_hdr.is_none() || parsed_range.is_some())
+    {
+        let shared = {
+            let guard = crate::lock_mutex(&ctx.stream_cache);
+
+            guard
+                .get(&cache_key)
+                .filter(|entry| entry.cached_at.elapsed() < CACHE_TTL)
+                .and_then(|entry| entry.shared_audio.clone())
+        };
+
+        if let Some(shared) = shared {
+            let start = parsed_range.map(|r| r.0).unwrap_or(0);
+            let available = shared.data.borrow().len() as u64;
+
+            if start >= shared.total || shared_seek_available(start, available) {
+                return serve_shared_audio(
+                    &mut writer_half,
+                    shared,
+                    parsed_range,
+                ).await;
+            }
+        }
+    }
+
     if method.eq_ignore_ascii_case("HEAD") {
         if let Some(ref pre) = prebuffered {
             if let Some(total) = pre.total_size {
@@ -518,6 +825,38 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
                 let _ = write_response(&mut writer_half, "502 Bad Gateway", &[], e.as_bytes()).await;
                 return Ok(());
             }
+        };
+
+        let cdn_resp = if method.eq_ignore_ascii_case("GET")
+            && range_hdr.is_none()
+            && cdn_resp.status().as_u16() == 200
+            && prebuffered.is_none()
+        {
+            if let Some(total) = cdn_resp.content_length()
+                .filter(|n| *n > 0 && *n <= MAX_SHARED_AUDIO_BYTES)
+            {
+                match attach_shared_audio(
+                    &ctx,
+                    &cache_key,
+                    &info,
+                    mime,
+                    total,
+                    cdn_resp,
+                ) {
+                    Ok(shared) => {
+                        return serve_shared_audio(
+                            &mut writer_half,
+                            shared,
+                            None,
+                        ).await;
+                    }
+                    Err(response) => response,
+                }
+            } else {
+                cdn_resp
+            }
+        } else {
+            cdn_resp
         };
 
         let mut head = format!(
@@ -760,4 +1099,123 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod shared_audio_tests {
+    use super::*;
+
+    #[test]
+    fn full_audio_range() {
+        assert_eq!(shared_audio_range(100, None), Some((0, 99)));
+    }
+
+    #[test]
+    fn open_audio_range() {
+        assert_eq!(
+            shared_audio_range(100, Some((40, None))),
+            Some((40, 99))
+        );
+    }
+
+    #[test]
+    fn bounded_audio_range() {
+        assert_eq!(
+            shared_audio_range(100, Some((20, Some(50)))),
+            Some((20, 50))
+        );
+    }
+
+    #[test]
+    fn clamps_audio_range() {
+        assert_eq!(
+            shared_audio_range(100, Some((20, Some(500)))),
+            Some((20, 99))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_audio_ranges() {
+        assert_eq!(shared_audio_range(0, None), None);
+        assert_eq!(shared_audio_range(100, Some((100, None))), None);
+        assert_eq!(
+            shared_audio_range(100, Some((50, Some(20)))),
+            None
+        );
+    }
+
+    #[test]
+    fn distant_seek_uses_network() {
+        assert!(shared_seek_available(100, 200));
+        assert!(shared_seek_available(200, 200));
+        assert!(!shared_seek_available(4 * 1024 * 1024, 100));
+    }
+
+    #[tokio::test]
+    async fn shared_buffer_serves_exact_range() {
+        use tokio::io::AsyncReadExt;
+
+        let (_sender, receiver) = tokio::sync::watch::channel(
+            b"0123456789".to_vec()
+        );
+
+        let shared = SharedAudioBuffer {
+            data: receiver,
+            total: 10,
+            mime: "audio/mpeg",
+            identity: Arc::new(()),
+        };
+
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+
+        serve_shared_audio(
+            &mut writer,
+            shared,
+            Some((2, Some(5))),
+        ).await.unwrap();
+
+        drop(writer);
+
+        let mut result = Vec::new();
+        reader.read_to_end(&mut result).await.unwrap();
+
+        let response = String::from_utf8(result).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 206"));
+        assert!(response.contains("Content-Range: bytes 2-5/10"));
+        assert!(response.contains("Content-Length: 4"));
+        assert!(response.ends_with("\r\n\r\n2345"));
+    }
+
+    #[tokio::test]
+    async fn shared_buffer_accepts_incremental_data() {
+        let (sender, receiver) = tokio::sync::watch::channel(Vec::new());
+
+        let mut output = SharedAudioWriter {
+            sender,
+            limit: 10,
+        };
+
+        output.write_all(b"01234").await.unwrap();
+        assert_eq!(&*receiver.borrow(), b"01234");
+
+        output.write_all(b"56789").await.unwrap();
+        assert_eq!(&*receiver.borrow(), b"0123456789");
+
+        assert!(output.write_all(b"X").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_buffer_stops_without_consumers() {
+        let (sender, receiver) = tokio::sync::watch::channel(Vec::new());
+
+        let mut output = SharedAudioWriter {
+            sender,
+            limit: 10,
+        };
+
+        drop(receiver);
+
+        assert!(output.write_all(b"123").await.is_err());
+    }
 }

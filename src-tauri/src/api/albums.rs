@@ -43,7 +43,7 @@ impl YandexApiClient {
             .map(|arr| {
                 arr.iter()
                     .map(|a| Artist {
-                        id: a["id"].as_u64().unwrap_or(0),
+                        id: crate::models::parse_positive_id(&a["id"]).unwrap_or_default(),
                         name: a["name"].as_str().unwrap_or("").to_string(),
                         cover: None,
                     })
@@ -72,7 +72,7 @@ impl YandexApiClient {
                             .map(|arr| {
                                 arr.iter()
                                     .map(|a| Artist {
-                                        id: a["id"].as_u64().unwrap_or(0),
+                                        id: crate::models::parse_positive_id(&a["id"]).unwrap_or_default(),
                                         name: a["name"].as_str().unwrap_or("").to_string(),
                                         cover: None,
                                     })
@@ -133,7 +133,7 @@ impl YandexApiClient {
                             .map(|arr| {
                                 arr.iter()
                                     .map(|a| Artist {
-                                        id: a["id"].as_u64().unwrap_or(0),
+                                        id: crate::models::parse_positive_id(&a["id"]).unwrap_or_default(),
                                         name: a["name"].as_str().unwrap_or("").to_string(),
                                         cover: None,
                                     })

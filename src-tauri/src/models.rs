@@ -255,3 +255,49 @@ pub struct HistoryDay {
     pub date: String,
     pub blocks: Vec<HistoryBlock>,
 }
+
+pub fn parse_positive_id(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .filter(|id| *id > 0)
+}
+
+#[cfg(test)]
+mod positive_id_tests {
+    use super::parse_positive_id;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_numeric_id() {
+        assert_eq!(parse_positive_id(&json!(41052)), Some(41052));
+    }
+
+    #[test]
+    fn accepts_string_id() {
+        assert_eq!(parse_positive_id(&json!("41052")), Some(41052));
+    }
+
+    #[test]
+    fn accepts_trimmed_string_id() {
+        assert_eq!(parse_positive_id(&json!(" 41052 ")), Some(41052));
+    }
+
+    #[test]
+    fn rejects_zero_id() {
+        assert_eq!(parse_positive_id(&json!(0)), None);
+        assert_eq!(parse_positive_id(&json!("0")), None);
+    }
+
+    #[test]
+    fn rejects_invalid_id() {
+        assert_eq!(parse_positive_id(&json!(null)), None);
+        assert_eq!(parse_positive_id(&json!("")), None);
+        assert_eq!(parse_positive_id(&json!("invalid")), None);
+        assert_eq!(parse_positive_id(&json!(-1)), None);
+        assert_eq!(parse_positive_id(&json!(12.5)), None);
+        assert_eq!(parse_positive_id(&json!(false)), None);
+    }
+}

@@ -108,7 +108,7 @@ fn parse_track_value(item: &serde_json::Value) -> Option<Track> {
         .map(|arr| {
             arr.iter()
                 .map(|a| crate::models::Artist {
-                    id: a["id"].as_u64().unwrap_or(0),
+                    id: crate::models::parse_positive_id(&a["id"]).unwrap_or_default(),
                     name: a["name"].as_str().unwrap_or("").to_string(),
                     cover: None,
                 })

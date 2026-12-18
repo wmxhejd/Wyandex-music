@@ -56,7 +56,8 @@ export function useCoverColors(coverUrl?: string, trackSeed = "default") {
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.referrerPolicy = "no-referrer";
-    img.src = coverUrl;
+    img.decoding = "async";
+    img.fetchPriority = "low";
 
     img.onload = () => {
       if (cancelled) return;
@@ -112,9 +113,18 @@ export function useCoverColors(coverUrl?: string, trackSeed = "default") {
       }
     };
 
+    const timer = window.setTimeout(() => {
+      if (!cancelled) {
+        img.src = coverUrl;
+      }
+    }, 180);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
       img.onload = null;
+      img.onerror = null;
+      img.removeAttribute("src");
     };
   }, [coverUrl, trackSeed]);
 

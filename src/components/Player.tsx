@@ -167,6 +167,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       el.volume = Math.pow(volumeRef.current / 100, 3);
       el.dataset.switching = "1";
       el.dataset.trackId = String(track.id);
+      el.preload = "auto";
       el.src = streamUrl;
       el.load();
 
@@ -304,7 +305,31 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
   useEffect(() => {
     if (!track) return;
-    loadStreamUrl(false);
+
+    let cancelled = false;
+
+    if (playIntentRef.current) {
+      void loadStreamUrl(false);
+    } else {
+      loadingTrackRef.current = true;
+
+      queueMicrotask(() => {
+        if (!cancelled) {
+          void loadStreamUrl(false);
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      loadingTrackRef.current = false;
+      activeRequestIdRef.current += 1;
+
+      if (switchingTimerRef.current !== null) {
+        window.clearTimeout(switchingTimerRef.current);
+        switchingTimerRef.current = null;
+      }
+    };
   }, [track?.id]);
 
   useEffect(() => {
@@ -319,7 +344,10 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
     const artist = track.artists?.map((a) => a.name).join(", ") || "";
 
-    invoke<LyricsData>("get_lyrics", {
+    const lyricsTimer = window.setTimeout(() => {
+      if (isCancelled) return;
+
+      invoke<LyricsData>("get_lyrics", {
       trackId: track.id,
       artist,
       title: track.title,
@@ -351,10 +379,12 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       if (!isCancelled) {
         setLyricsLoading(false);
       }
-    });
+      });
+    }, 350);
 
     return () => {
       isCancelled = true;
+      window.clearTimeout(lyricsTimer);
     };
   }, [track?.id, track?.durationMs]);
 

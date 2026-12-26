@@ -102,6 +102,47 @@ fn shared_audio_range(
     Some((start, end))
 }
 
+fn prebuffer_matches_source(
+    pre: &PrebufferedHead,
+    info: &FileInfoResult,
+) -> bool {
+    pre.source_urls.as_ref() == &info.urls
+        && pre.source_codec == info.codec
+        && pre.source_transport == info.transport
+}
+
+fn can_share_prebuffer(
+    pre_len: u64,
+    total: u64,
+    start: u64,
+) -> bool {
+    pre_len > 0
+        && pre_len < total
+        && total <= MAX_SHARED_AUDIO_BYTES
+        && start < pre_len
+}
+
+fn valid_prebuffer_tail(
+    status: u16,
+    range: Option<(u64, u64, Option<u64>)>,
+    length: Option<u64>,
+    offset: u64,
+    total: u64,
+) -> bool {
+    if status != 206 || offset == 0 || offset >= total {
+        return false;
+    }
+
+    let Some((start, end, Some(size))) = range else {
+        return false;
+    };
+
+    start == offset
+        && end == total - 1
+        && size == total
+        && length.is_none_or(|value| value == total - offset)
+}
+
 fn shared_seek_available(start: u64, available: u64) -> bool {
     start <= available.saturating_add(MAX_SHARED_SEEK_AHEAD)
 }
@@ -196,14 +237,19 @@ fn attach_shared_audio(
     mime: &'static str,
     total: u64,
     response: reqwest::Response,
+    prefix: &[u8],
 ) -> Result<SharedAudioBuffer, reqwest::Response> {
     if total == 0 || total > MAX_SHARED_AUDIO_BYTES {
         return Err(response);
     }
 
-    let (sender, receiver) = tokio::sync::watch::channel(
-        Vec::with_capacity(total as usize)
-    );
+    if prefix.len() as u64 >= total && !prefix.is_empty() {
+        return Err(response);
+    }
+
+    let mut initial = Vec::with_capacity(total as usize);
+    initial.extend_from_slice(prefix);
+    let (sender, receiver) = tokio::sync::watch::channel(initial);
 
     let identity = Arc::new(());
 
@@ -215,8 +261,12 @@ fn attach_shared_audio(
     };
 
     {
-        let mut guard = crate::lock_mutex(&ctx.stream_cache);
+        let active_epoch = ctx.playback.sender.borrow();
+        if ctx.request_epoch.is_some_and(|epoch| epoch != *active_epoch) {
+            return Err(response);
+        }
 
+        let mut guard = crate::lock_mutex(&ctx.stream_cache);
         let valid = guard.get(cache_key).is_some_and(|entry| {
             entry.cached_at.elapsed() < CACHE_TTL
                 && entry.info.urls == info.urls
@@ -306,7 +356,10 @@ pub struct CachedStreamInfo {
 
 #[derive(Clone)]
 pub struct PrebufferedHead {
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
+    source_urls: Arc<Vec<String>>,
+    source_codec: String,
+    source_transport: String,
     pub total_size: Option<u64>,
     pub mime: &'static str,
     pub cached_at: Instant,
@@ -314,11 +367,81 @@ pub struct PrebufferedHead {
 
 #[derive(Clone)]
 pub struct ProxyContext {
+    pub playback: PlaybackEpoch,
+    pub request_epoch: Option<u32>,
     pub http_client: reqwest::Client,
     pub stream_client: reqwest::Client,
     pub config: Arc<Mutex<YandexConfig>>,
     pub stream_cache: Arc<Mutex<HashMap<String, CachedStreamInfo>>>,
     pub prebuffer_cache: Arc<Mutex<HashMap<String, PrebufferedHead>>>,
+}
+
+#[derive(Clone)]
+pub struct PlaybackEpoch {
+    sender: tokio::sync::watch::Sender<u32>,
+}
+
+impl PlaybackEpoch {
+    pub fn new() -> Self {
+        let (sender, _) = tokio::sync::watch::channel(0);
+        Self { sender }
+    }
+
+    pub fn advance(
+        &self,
+        cache: &Mutex<HashMap<String, CachedStreamInfo>>,
+    ) -> u32 {
+        let mut result = 0;
+        self.sender.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1).max(1);
+            result = *epoch;
+
+            let mut guard = crate::lock_mutex(cache);
+            for entry in guard.values_mut() {
+                let incomplete = entry.shared_audio.as_ref().is_some_and(|shared| {
+                    let available = shared.data.borrow().len() as u64;
+                    available < shared.total
+                });
+
+                if incomplete {
+                    entry.shared_audio = None;
+                }
+            }
+        });
+        result
+    }
+
+    fn current(&self, epoch: u32) -> bool {
+        epoch != 0 && *self.sender.borrow() == epoch
+    }
+
+    async fn run<F, T>(&self, epoch: u32, work: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let mut receiver = self.sender.subscribe();
+
+        if epoch == 0 || *receiver.borrow_and_update() != epoch {
+            return None;
+        }
+
+        tokio::select! {
+            biased;
+            _ = receiver.changed() => None,
+            result = work => {
+                if self.current(epoch) {
+                    Some(result)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn activate_playback(state: tauri::State<'_, crate::AppState>) -> u32 {
+    state.playback.advance(&state.stream_cache)
 }
 
 pub async fn start_proxy_server(ctx: ProxyContext) -> u16 {
@@ -453,7 +576,15 @@ async fn resolve_cached_or_fresh(
 
     let client = YandexApiClient::with_client(ctx.http_client.clone(), token, device_id);
     let info = client.resolve_stream_info(track_id, quality).await?;
-    insert_stream_cache(&ctx.stream_cache, cache_key, info.clone(), quality);
+    {
+        let active_epoch = ctx.playback.sender.borrow();
+
+        if ctx.request_epoch.is_some_and(|epoch| epoch != *active_epoch) {
+            return Err("Playback superseded".to_string());
+        }
+
+        insert_stream_cache(&ctx.stream_cache, cache_key, info.clone(), quality);
+    }
 
     Ok(info)
 }
@@ -522,9 +653,37 @@ pub async fn prebuffer_track_head(ctx: &ProxyContext, track_id: &str, quality: &
     }
 
     let mut info = resolve_cached_or_fresh(ctx, track_id, quality, false).await?;
-    let mime = codec_mime(&info.codec);
     let range_hdr = format!("bytes=0-{}", PREBUFFER_BYTES - 1);
     let resp = fetch_cdn_with_refresh(ctx, track_id, quality, &mut info, Some(&range_hdr)).await?;
+    let mime = codec_mime(&info.codec);
+
+    if info.transport == "raw" {
+        let status = resp.status().as_u16();
+
+        if status == 200 {
+            if resp.content_length().is_none_or(|n| n == 0 || n > PREBUFFER_BYTES) {
+                return Ok(());
+            }
+        } else if status == 206 {
+            let range = resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total);
+
+            let Some((0, end, total)) = range else {
+                return Ok(());
+            };
+
+            if end >= PREBUFFER_BYTES
+                || total.is_some_and(|n| end >= n)
+                || resp.content_length().is_some_and(|n| n != end + 1)
+            {
+                return Ok(());
+            }
+        } else {
+            return Ok(());
+        }
+    }
     let total_size = resp
         .headers()
         .get("content-range")
@@ -539,11 +698,44 @@ pub async fn prebuffer_track_head(ctx: &ProxyContext, track_id: &str, quality: &
             }
         });
 
-    let mut bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading prebuffer body: {}", e))?
-        .to_vec();
+    let mut bytes = if info.transport == "raw" {
+        let expected = if resp.status().as_u16() == 206 {
+            resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+                .map(|(_, end, _)| end + 1)
+        } else {
+            resp.content_length()
+        };
+
+        let Some(expected) = expected.filter(|n| *n > 0 && *n <= PREBUFFER_BYTES) else {
+            return Ok(());
+        };
+
+        let mut response = resp;
+        let mut data = Vec::with_capacity(expected as usize);
+
+        while let Some(chunk) = response.chunk().await
+            .map_err(|_| "Failed reading prebuffer body".to_string())?
+        {
+            if chunk.len() > (expected as usize).saturating_sub(data.len()) {
+                return Ok(());
+            }
+            data.extend_from_slice(&chunk);
+        }
+
+        if data.len() != expected as usize {
+            return Ok(());
+        }
+
+        data
+    } else {
+        resp.bytes()
+            .await
+            .map_err(|_| "Failed reading prebuffer body".to_string())?
+            .to_vec()
+    };
 
     if info.transport == "encraw" {
         if let Some(ref key_hex) = info.key {
@@ -564,7 +756,10 @@ pub async fn prebuffer_track_head(ctx: &ProxyContext, track_id: &str, quality: &
     guard.insert(
         cache_key,
         PrebufferedHead {
-            bytes,
+            bytes: Arc::new(bytes),
+            source_urls: Arc::new(info.urls.clone()),
+            source_codec: info.codec.clone(),
+            source_transport: info.transport.clone(),
             total_size,
             mime,
             cached_at: Instant::now(),
@@ -671,6 +866,46 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
         .filter(|q| !q.is_empty())
         .unwrap_or("lossless");
 
+    let Some(epoch) = query_str
+        .split('&')
+        .find_map(|p| p.strip_prefix("v="))
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|epoch| *epoch != 0)
+    else {
+        let _ = write_response(&mut writer_half, "400 Bad Request", &[], b"").await;
+        return Ok(());
+    };
+
+    let playback = ctx.playback.clone();
+
+    if !playback.current(epoch) {
+        return Ok(());
+    }
+
+    let mut ctx = ctx;
+    ctx.request_epoch = Some(epoch);
+
+    playback.run(
+        epoch,
+        serve_playback_request(
+            writer_half,
+            ctx,
+            &method,
+            track_id,
+            quality,
+            range_hdr,
+        ),
+    ).await.unwrap_or(Ok(()))
+}
+
+async fn serve_playback_request(
+    mut writer_half: tokio::net::tcp::WriteHalf<'_>,
+    ctx: ProxyContext,
+    method: &str,
+    track_id: &str,
+    quality: &str,
+    range_hdr: Option<String>,
+) -> Result<(), String> {
     let cache_key = format!("{}:{}", track_id, quality);
     let prebuffered = {
         let guard = crate::lock_mutex(&ctx.prebuffer_cache);
@@ -753,6 +988,74 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
             return Ok(());
         }
     };
+
+    let mut prebuffered = prebuffered;
+
+    if prebuffered.as_ref().is_some_and(|pre| {
+        pre.source_transport == "raw" && !prebuffer_matches_source(pre, &info)
+    }) {
+        prebuffered = None;
+    }
+
+    if method.eq_ignore_ascii_case("GET")
+        && info.transport == "raw"
+        && (range_hdr.is_none() || parsed_range.is_some())
+    {
+        if let Some(pre) = prebuffered.as_ref() {
+            let pre_len = pre.bytes.len() as u64;
+            let start = parsed_range.map(|range| range.0).unwrap_or(0);
+
+            if let Some(total) = pre.total_size.filter(|total| {
+                can_share_prebuffer(pre_len, *total, start)
+            }) {
+                let tail_range = format!("bytes={}-", pre_len);
+
+                let response = fetch_cdn_with_refresh(
+                    &ctx,
+                    track_id,
+                    quality,
+                    &mut info,
+                    Some(&tail_range),
+                ).await;
+
+                if let Ok(response) = response {
+                    let range = response.headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_total);
+
+                    if info.transport == "raw"
+                        && prebuffer_matches_source(pre, &info)
+                        && valid_prebuffer_tail(
+                            response.status().as_u16(),
+                            range,
+                            response.content_length(),
+                            pre_len,
+                            total,
+                        )
+                    {
+                        if let Ok(shared) = attach_shared_audio(
+                            &ctx,
+                            &cache_key,
+                            &info,
+                            codec_mime(&info.codec),
+                            total,
+                            response,
+                            pre.bytes.as_slice(),
+                        ) {
+                            return serve_shared_audio(
+                                &mut writer_half,
+                                shared,
+                                parsed_range,
+                            ).await;
+                        }
+                    }
+                }
+
+                prebuffered = None;
+            }
+        }
+    }
 
     let mime = codec_mime(&info.codec);
 
@@ -842,6 +1145,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: ProxyContext) -> Result<(
                     mime,
                     total,
                     cdn_resp,
+                    &[],
                 ) {
                     Ok(shared) => {
                         return serve_shared_audio(
@@ -1217,5 +1521,373 @@ mod shared_audio_tests {
         drop(receiver);
 
         assert!(output.write_all(b"123").await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod playback_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn initial_epoch_is_inactive() {
+        let playback = PlaybackEpoch::new();
+        assert!(!playback.current(0));
+        assert!(!playback.current(1));
+    }
+
+    #[test]
+    fn advance_invalidates_previous_epoch() {
+        let playback = PlaybackEpoch::new();
+        let cache = Mutex::new(HashMap::new());
+        let first = playback.advance(&cache);
+        assert!(playback.current(first));
+
+        let second = playback.advance(&cache);
+        assert_ne!(first, second);
+        assert!(!playback.current(first));
+        assert!(playback.current(second));
+    }
+
+    #[test]
+    fn cloned_epoch_observes_changes() {
+        let playback = PlaybackEpoch::new();
+        let other = playback.clone();
+        let cache = Mutex::new(HashMap::new());
+
+        let first = playback.advance(&cache);
+        assert!(other.current(first));
+
+        let second = other.advance(&cache);
+        assert!(playback.current(second));
+        assert!(!playback.current(first));
+    }
+
+    #[tokio::test]
+    async fn stale_work_is_not_started() {
+        let playback = PlaybackEpoch::new();
+        let cache = Mutex::new(HashMap::new());
+        let first = playback.advance(&cache);
+        playback.advance(&cache);
+
+        let started = std::sync::atomic::AtomicBool::new(false);
+
+        let result = playback.run(first, async {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            42u32
+        }).await;
+
+        assert_eq!(result, None);
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn current_work_completes() {
+        let playback = PlaybackEpoch::new();
+        let cache = Mutex::new(HashMap::new());
+        let epoch = playback.advance(&cache);
+        let result = playback.run(epoch, async { 42u32 }).await;
+        assert_eq!(result, Some(42));
+    }
+
+    #[tokio::test]
+    async fn pending_work_is_cancelled() {
+        let playback = PlaybackEpoch::new();
+        let cache = Mutex::new(HashMap::new());
+        let epoch = playback.advance(&cache);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let worker = playback.clone();
+
+        let task = tokio::spawn(async move {
+            worker.run(epoch, async move {
+                let _ = started_tx.send(());
+                std::future::pending::<u32>().await
+            }).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await.unwrap().unwrap();
+
+        playback.advance(&cache);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await.unwrap().unwrap();
+
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn same_epoch_allows_multiple_requests() {
+        let playback = PlaybackEpoch::new();
+        let cache = Mutex::new(HashMap::new());
+        let epoch = playback.advance(&cache);
+
+        let (a, b) = tokio::join!(
+            playback.run(epoch, async { 1u32 }),
+            playback.run(epoch, async { 2u32 }),
+        );
+
+        assert_eq!(a, Some(1));
+        assert_eq!(b, Some(2));
+    }
+
+    #[test]
+    fn completed_buffer_survives_epoch_change() {
+        let playback = PlaybackEpoch::new();
+        let cache = Mutex::new(HashMap::new());
+        let (_, receiver) = tokio::sync::watch::channel(vec![1u8, 2, 3]);
+
+        let entry = CachedStreamInfo {
+            shared_audio: Some(SharedAudioBuffer {
+                data: receiver,
+                total: 3,
+                mime: "audio/mpeg",
+                identity: Arc::new(()),
+            }),
+            info: FileInfoResult {
+                urls: Vec::new(),
+                codec: "mp3".to_string(),
+                transport: "raw".to_string(),
+                key: None,
+            },
+            quality: "hq".to_string(),
+            cached_at: Instant::now(),
+        };
+
+        crate::lock_mutex(&cache).insert("test".to_string(), entry);
+        playback.advance(&cache);
+
+        let guard = crate::lock_mutex(&cache);
+        assert!(guard["test"].shared_audio.is_some());
+    }
+
+    #[test]
+    fn incomplete_buffer_is_released() {
+        let playback = PlaybackEpoch::new();
+        let cache = Mutex::new(HashMap::new());
+        let (_, receiver) = tokio::sync::watch::channel(vec![1u8, 2, 3]);
+
+        let entry = CachedStreamInfo {
+            shared_audio: Some(SharedAudioBuffer {
+                data: receiver,
+                total: 10,
+                mime: "audio/mpeg",
+                identity: Arc::new(()),
+            }),
+            info: FileInfoResult {
+                urls: Vec::new(),
+                codec: "mp3".to_string(),
+                transport: "raw".to_string(),
+                key: None,
+            },
+            quality: "hq".to_string(),
+            cached_at: Instant::now(),
+        };
+
+        crate::lock_mutex(&cache).insert("test".to_string(), entry);
+        playback.advance(&cache);
+
+        let guard = crate::lock_mutex(&cache);
+        assert!(guard["test"].shared_audio.is_none());
+    }
+}
+
+#[cfg(test)]
+mod prebuffer_integration_tests {
+    use super::*;
+
+    #[test]
+    fn eligible_prebuffer_can_be_shared() {
+        assert!(can_share_prebuffer(100, 500, 0));
+        assert!(can_share_prebuffer(100, 500, 99));
+    }
+
+    #[test]
+    fn empty_prebuffer_is_rejected() {
+        assert!(!can_share_prebuffer(0, 500, 0));
+    }
+
+    #[test]
+    fn complete_prebuffer_needs_no_tail() {
+        assert!(!can_share_prebuffer(500, 500, 0));
+        assert!(!can_share_prebuffer(501, 500, 0));
+    }
+
+    #[test]
+    fn oversized_audio_keeps_existing_path() {
+        assert!(!can_share_prebuffer(
+            100,
+            MAX_SHARED_AUDIO_BYTES + 1,
+            0,
+        ));
+
+        assert!(can_share_prebuffer(
+            100,
+            MAX_SHARED_AUDIO_BYTES,
+            0,
+        ));
+    }
+
+    #[test]
+    fn seek_outside_prebuffer_is_not_promoted() {
+        assert!(!can_share_prebuffer(100, 500, 100));
+        assert!(!can_share_prebuffer(100, 500, 450));
+    }
+
+    #[test]
+    fn valid_tail_is_accepted() {
+        assert!(valid_prebuffer_tail(
+            206,
+            Some((100, 499, Some(500))),
+            Some(400),
+            100,
+            500,
+        ));
+
+        assert!(valid_prebuffer_tail(
+            206,
+            Some((100, 499, Some(500))),
+            None,
+            100,
+            500,
+        ));
+    }
+
+    #[test]
+    fn full_response_is_not_joined_to_prebuffer() {
+        assert!(!valid_prebuffer_tail(
+            200,
+            Some((100, 499, Some(500))),
+            Some(400),
+            100,
+            500,
+        ));
+    }
+
+    #[test]
+    fn unexpected_tail_offset_is_rejected() {
+        assert!(!valid_prebuffer_tail(
+            206,
+            Some((0, 499, Some(500))),
+            Some(500),
+            100,
+            500,
+        ));
+    }
+
+    #[test]
+    fn unexpected_tail_length_is_rejected() {
+        assert!(!valid_prebuffer_tail(
+            206,
+            Some((100, 499, Some(500))),
+            Some(399),
+            100,
+            500,
+        ));
+    }
+
+    #[test]
+    fn mismatched_total_is_rejected() {
+        assert!(!valid_prebuffer_tail(
+            206,
+            Some((100, 499, Some(501))),
+            Some(400),
+            100,
+            500,
+        ));
+
+        assert!(!valid_prebuffer_tail(
+            206,
+            Some((100, 499, None)),
+            Some(400),
+            100,
+            500,
+        ));
+    }
+
+    #[test]
+    fn different_sources_are_rejected() {
+        let pre = PrebufferedHead {
+            bytes: Arc::new(vec![1, 2, 3]),
+            source_urls: Arc::new(vec!["source-a".to_string()]),
+            source_codec: "mp3".to_string(),
+            source_transport: "raw".to_string(),
+            total_size: Some(10),
+            mime: "audio/mpeg",
+            cached_at: Instant::now(),
+        };
+
+        let mut info = FileInfoResult {
+            urls: vec!["source-a".to_string()],
+            codec: "mp3".to_string(),
+            transport: "raw".to_string(),
+            key: None,
+        };
+
+        assert!(prebuffer_matches_source(&pre, &info));
+
+        info.urls = vec!["source-b".to_string()];
+
+        assert!(!prebuffer_matches_source(&pre, &info));
+    }
+
+    #[tokio::test]
+    async fn shared_buffer_accepts_prefilled_head() {
+        use tokio::io::AsyncWriteExt;
+
+        let (sender, receiver) = tokio::sync::watch::channel(vec![1u8, 2, 3]);
+
+        let mut output = SharedAudioWriter {
+            sender,
+            limit: 6,
+        };
+
+        output.write_all(&[4, 5, 6]).await.unwrap();
+
+        assert_eq!(
+            receiver.borrow().as_slice(),
+            &[1, 2, 3, 4, 5, 6],
+        );
+
+        assert!(output.write_all(&[7]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_buffer_serves_range_across_prebuffer_boundary() {
+        use tokio::io::AsyncReadExt;
+
+        let (_sender, receiver) =
+            tokio::sync::watch::channel(vec![1u8, 2, 3, 4, 5, 6]);
+
+        let shared = SharedAudioBuffer {
+            data: receiver,
+            total: 6,
+            mime: "audio/mpeg",
+            identity: Arc::new(()),
+        };
+
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+
+        serve_shared_audio(
+            &mut writer,
+            shared,
+            Some((1, Some(4))),
+        ).await.unwrap();
+
+        drop(writer);
+
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+
+        let boundary = response.windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap() + 4;
+
+        assert_eq!(&response[boundary..], &[2, 3, 4, 5]);
+
+        let headers = String::from_utf8_lossy(&response[..boundary]);
+
+        assert!(headers.contains("206 Partial Content"));
+        assert!(headers.contains("Content-Range: bytes 1-4/6"));
+        assert!(headers.contains("Content-Length: 4"));
     }
 }

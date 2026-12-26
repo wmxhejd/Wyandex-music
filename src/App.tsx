@@ -2,8 +2,10 @@ import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import LoginScreen from "./components/LoginScreen";
 import MainLayout from "./components/MainLayout";
+import { AccountProvider } from "./components/SettingsView";
 import { LikesProvider } from "./context/LikesContext";
 import { applyFont, readFont, FONT_EVENT } from "./utils/fonts";
+import { attachWheelSliders } from "./utils/wheelSliders";
 import { clearHistoryCache } from "./components/HistoryView";
 import { suspendAudioKeepalive } from "./utils/audioKeepalive";
 
@@ -19,6 +21,7 @@ function App() {
     };
 
     syncFonts();
+    const detachWheel = attachWheelSliders();
     window.addEventListener(FONT_EVENT, syncFonts);
 
     const disableContextMenu = (e: MouseEvent) => e.preventDefault();
@@ -56,6 +59,7 @@ function App() {
     checkAuth();
 
     return () => {
+      detachWheel();
       window.removeEventListener(FONT_EVENT, syncFonts);
       window.removeEventListener("contextmenu", disableContextMenu);
       window.removeEventListener("keydown", blockSpaceScroll, { capture: true });
@@ -112,7 +116,9 @@ function App() {
 
     {isAuthenticated ? (
       <LikesProvider>
+      <AccountProvider>
       <MainLayout onLogout={handleLogout} />
+      </AccountProvider>
       </LikesProvider>
     ) : (
       <LoginScreen onLoginSuccess={handleLoginSuccess} />

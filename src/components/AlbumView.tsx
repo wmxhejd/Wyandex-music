@@ -1,4 +1,13 @@
-import { useState, useEffect } from "react";
+import {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
+  type RefObject,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Disc3, Play } from "lucide-react";
 import TrackList from "./TrackList";
@@ -14,34 +23,148 @@ interface AlbumDetails {
   tracks: Track[];
 }
 
+export interface AlbumNavigationState {
+  albumId: number;
+  visibleCount: number;
+  scrollTop: number;
+}
+
+export interface AlbumNavigationHandle {
+  capture: () => AlbumNavigationState;
+}
+
+export interface AlbumCacheEntry {
+  albumId: number;
+  fetchedAt: number;
+  album: AlbumDetails;
+}
+
+const ALBUM_CACHE_TTL_MS = 120_000;
+const ALBUM_CACHE_TRACK_LIMIT = 300;
+
+function readAlbumCache(
+  cache: AlbumCacheEntry | null,
+  albumId: number
+): AlbumDetails | null {
+  if (!cache || cache.albumId !== albumId) return null;
+
+  const age = Date.now() - cache.fetchedAt;
+
+  return age >= 0 &&
+    age < ALBUM_CACHE_TTL_MS &&
+    cache.album.tracks.length <= ALBUM_CACHE_TRACK_LIMIT
+    ? cache.album
+    : null;
+}
+
 interface AlbumViewProps {
+  navigationRef?: Ref<AlbumNavigationHandle>;
+  initialNavigation?: AlbumNavigationState;
+  scrollContainerRef: RefObject<HTMLElement | null>;
+  albumCacheRef: RefObject<AlbumCacheEntry | null>;
   albumId: number;
   onBack: () => void;
   onPlayTrack: (track: Track, tracks?: Track[]) => void;
   onArtistClick?: (artistId: number) => void;
 }
 
-export default function AlbumView({ albumId, onBack, onPlayTrack, onArtistClick }: AlbumViewProps) {
-  const [album, setAlbum] = useState<AlbumDetails | null>(null);
-  const [loading, setLoading] = useState(true);
+export default function AlbumView({
+  albumId,
+  onBack,
+  onPlayTrack,
+  onArtistClick,
+  navigationRef,
+  initialNavigation,
+  scrollContainerRef,
+  albumCacheRef,
+}: AlbumViewProps) {
+  const [initial] = useState(() =>
+    initialNavigation?.albumId === albumId ? initialNavigation : undefined
+  );
+
+  const [album, setAlbum] = useState<AlbumDetails | null>(() =>
+    readAlbumCache(albumCacheRef.current, albumId)
+  );
+
   const [error, setError] = useState("");
+  const loading = !album && !error;
+
+  const visibleCountRef = useRef(initial?.visibleCount ?? 25);
+  const pendingScrollRef = useRef<number | null>(initial?.scrollTop ?? 0);
+
+  const handleVisibleCountChange = useCallback((count: number) => {
+    visibleCountRef.current = count;
+  }, []);
+
+  useImperativeHandle(navigationRef, () => ({
+    capture: () => ({
+      albumId,
+      visibleCount: visibleCountRef.current,
+      scrollTop: Math.max(
+        0,
+        pendingScrollRef.current ?? scrollContainerRef.current?.scrollTop ?? 0
+      ),
+    }),
+  }), [albumId, scrollContainerRef]);
 
   useEffect(() => {
-    loadAlbum();
-  }, [albumId]);
+    if (album) return;
 
-  const loadAlbum = async () => {
-    try {
-      setLoading(true);
-      setError("");
-      const data = await invoke<AlbumDetails>("get_album_with_tracks", { albumId });
-      setAlbum(data);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
+    let cancelled = false;
+
+    const loadAlbum = async () => {
+      try {
+        const data = await invoke<AlbumDetails>("get_album_with_tracks", { albumId });
+
+        if (cancelled) return;
+
+        if (!data || !Array.isArray(data.tracks)) {
+          throw new Error("Не удалось получить треки альбома");
+        }
+
+        if (data.tracks.length <= ALBUM_CACHE_TRACK_LIMIT) {
+          albumCacheRef.current = {
+            albumId,
+            fetchedAt: Date.now(),
+            album: data,
+          };
+        }
+
+        setAlbum(data);
+      } catch (err) {
+        if (!cancelled) {
+          setError(String(err) || "Ошибка загрузки альбома");
+        }
+      }
+    };
+
+    queueMicrotask(() => {
+      if (!cancelled) void loadAlbum();
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [albumId, album, albumCacheRef]);
+
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    const target = pendingScrollRef.current;
+
+    if (!container || target === null || !album) return;
+
+    const maxScroll = Math.max(
+      0,
+      container.scrollHeight - container.clientHeight
+    );
+
+    container.scrollTo({
+      top: Math.min(target, maxScroll),
+      behavior: "instant",
+    });
+
+    pendingScrollRef.current = null;
+  }, [album, scrollContainerRef]);
 
   if (loading) {
     return (
@@ -73,7 +196,7 @@ export default function AlbumView({ albumId, onBack, onPlayTrack, onArtistClick 
 
   return (
     <div className="space-y-6 select-none max-w-5xl">
-    <div className="glass-strong rounded-3xl p-6 sm:p-8 border border-white/10">
+    <div className="nx-hero glass-strong rounded-3xl p-6 sm:p-8 border border-white/10">
     <button
     onClick={onBack}
     className="flex items-center space-x-2 text-white/50 hover:text-white transition mb-4 sm:mb-6"
@@ -127,7 +250,12 @@ export default function AlbumView({ albumId, onBack, onPlayTrack, onArtistClick 
     </div>
     </div>
 
-    <TrackList tracks={album.tracks} onPlayTrack={onPlayTrack} />
+    <TrackList
+      tracks={album.tracks}
+      onPlayTrack={onPlayTrack}
+      initialVisibleCount={initial?.visibleCount}
+      onVisibleCountChange={handleVisibleCountChange}
+    />
     </div>
   );
 }

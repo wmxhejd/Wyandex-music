@@ -120,9 +120,10 @@ pub async fn open_auth_window(app: tauri::AppHandle) -> Result<(), String> {
                             let mut state_config = lock_mutex(&state.config);
                             state_config.access_token = Some(token);
                             state_config.user_id = user_id;
+                            state.playback.advance(&state.stream_cache);
                             lock_mutex(&state.stream_cache).clear();
                             lock_mutex(&state.prebuffer_cache).clear();
-                            lock_mutex(&state.lyrics_cache).clear();
+                            reset_lyrics_cache(&state);
                         }
 
                         let _ = app_clone.emit("auth-success", ());
@@ -169,9 +170,10 @@ pub async fn save_token(
 
     save_config(&config)?;
     crate::api::stream::reset_file_info_cooldown();
+    state.playback.advance(&state.stream_cache);
     lock_mutex(&state.stream_cache).clear();
     lock_mutex(&state.prebuffer_cache).clear();
-    lock_mutex(&state.lyrics_cache).clear();
+    reset_lyrics_cache(&state);
 
     let _ = app.emit("auth-success", ());
 
@@ -305,6 +307,8 @@ pub async fn prefetch_track(
         .unwrap_or_else(|| "lossless".to_string());
 
     let ctx = crate::proxy::ProxyContext {
+        playback: state.playback.clone(),
+        request_epoch: None,
         http_client: state.http_client.clone(),
         stream_client: state.stream_client.clone(),
         config: std::sync::Arc::clone(&state.config),
@@ -348,6 +352,26 @@ pub async fn send_play(
         }
     }
     client.send_play(uid, event).await
+}
+
+#[tauri::command]
+pub async fn get_liked_track_index(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::models::LikedTrackItem>, String> {
+    let (client, uid) = client_and_uid(&state)?;
+    client.get_liked_track_index(uid).await
+}
+
+#[tauri::command]
+pub async fn get_liked_track_batch(
+    items: Vec<crate::models::LikedTrackItem>,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let (client, _) = client_and_uid(&state)?;
+    let tracks = client.get_liked_track_batch(&items).await?;
+
+    serde_json::to_value(tracks)
+        .map_err(|e| format!("Serialization failed: {}", e))
 }
 
 #[tauri::command]
@@ -472,71 +496,258 @@ pub async fn unlike_track(track_id: String, state: State<'_, AppState>) -> Resul
     client.unlike_track(uid, &track_id).await
 }
 
+fn reset_lyrics_cache(state: &AppState) {
+    let mut inflight = lock_mutex(&state.lyrics_inflight);
+    state
+        .lyrics_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    inflight.clear();
+    lock_mutex(&state.lyrics_cache).clear();
+}
+
+fn lyrics_cache_is_fresh(entry: &crate::CachedLyrics) -> bool {
+    let ttl = if entry.result.providers.is_empty() {
+        LYRICS_EMPTY_TTL
+    } else {
+        LYRICS_CACHE_TTL
+    };
+    entry.cached_at.elapsed() < ttl
+}
+
+fn read_cached_lyrics(state: &AppState, clean_id: &str) -> Option<LyricsResult> {
+    let cache = lock_mutex(&state.lyrics_cache);
+    cache
+        .get(clean_id)
+        .filter(|entry| lyrics_cache_is_fresh(entry))
+        .map(|entry| entry.result.clone())
+}
+
+fn clean_lyrics_id(track_id: &str) -> Result<&str, String> {
+    let clean_id = track_id.split(':').next().unwrap_or(track_id).trim();
+    if clean_id.is_empty() {
+        return Err("Empty track ID".to_string());
+    }
+    Ok(clean_id)
+}
+
+#[derive(Clone)]
+pub(crate) enum LyricsUpdate {
+    Pending,
+    Preview(std::sync::Arc<crate::api::lyrics::LyricsProgress>),
+    Complete(Result<LyricsResult, String>),
+}
+
+pub(crate) type LyricsReceiver = tokio::sync::watch::Receiver<LyricsUpdate>;
+type LyricsSender = tokio::sync::watch::Sender<LyricsUpdate>;
+
+struct LyricsPreview {
+    preferred: String,
+    channel: tauri::ipc::Channel<LyricsResult>,
+    delivered: std::sync::atomic::AtomicBool,
+}
+
+impl LyricsPreview {
+    fn new(
+        preferred: String,
+        channel: tauri::ipc::Channel<LyricsResult>,
+    ) -> Self {
+        Self {
+            preferred,
+            channel,
+            delivered: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn publish(&self, progress: &crate::api::lyrics::LyricsProgress) {
+        use std::sync::atomic::Ordering;
+
+        if self.delivered.load(Ordering::Relaxed)
+            || !progress.ready_for(&self.preferred)
+        {
+            return;
+        }
+
+        if !self.delivered.swap(true, Ordering::AcqRel) {
+            let _ = self.channel.send(progress.result());
+        }
+    }
+}
+
+fn lyrics_generation_matches(state: &AppState, generation: u64) -> bool {
+    state
+        .lyrics_generation
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == generation
+}
+
+async fn receive_lyrics_updates<F, G>(
+    mut rx: LyricsReceiver,
+    mut on_preview: F,
+    is_current: G,
+) -> Result<LyricsResult, String>
+where
+    F: FnMut(&crate::api::lyrics::LyricsProgress) + Send,
+    G: Fn() -> bool + Send,
+{
+    loop {
+        let update = rx.borrow_and_update().clone();
+
+        if !is_current() {
+            return Err("Lyrics request expired".to_string());
+        }
+
+        match update {
+            LyricsUpdate::Pending => {}
+            LyricsUpdate::Preview(progress) => on_preview(&progress),
+            LyricsUpdate::Complete(result) => return result,
+        }
+
+        if rx.changed().await.is_err() {
+            return Err("Lyrics request interrupted".to_string());
+        }
+    }
+}
+
+async fn wait_for_lyrics(
+    rx: LyricsReceiver,
+    state: &AppState,
+    generation: u64,
+    preview: Option<&LyricsPreview>,
+) -> Result<LyricsResult, String> {
+    receive_lyrics_updates(
+        rx,
+        |progress| {
+            if let Some(preview) = preview {
+                preview.publish(progress);
+            }
+        },
+        || lyrics_generation_matches(state, generation),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_ready_lyrics(
+    track_id: String,
+    preferred: String,
+    on_preview: tauri::ipc::Channel<LyricsResult>,
+    state: State<'_, AppState>,
+) -> Result<Option<LyricsResult>, String> {
+    let clean_id = clean_lyrics_id(&track_id)?;
+    let preview = LyricsPreview::new(preferred, on_preview);
+
+    let (pending, generation) = {
+        let inflight = lock_mutex(&state.lyrics_inflight);
+
+        if let Some(cached) = read_cached_lyrics(&state, clean_id) {
+            return Ok(Some(cached));
+        }
+
+        let generation = state
+            .lyrics_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let pending = inflight
+            .get(clean_id)
+            .filter(|rx| rx.has_changed().is_ok())
+            .cloned();
+
+        (pending, generation)
+    };
+
+    match pending {
+        Some(rx) => {
+            wait_for_lyrics(rx, &state, generation, Some(&preview))
+                .await
+                .map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
 async fn resolve_lyrics_cached(
     track_id: &str,
     artist: &str,
     title: &str,
     duration_ms: u64,
     state: &State<'_, AppState>,
+    preview: Option<&LyricsPreview>,
 ) -> Result<LyricsResult, String> {
-    let clean_id = track_id.split(':').next().unwrap_or(track_id).trim().to_string();
-    if clean_id.is_empty() {
-        return Err("Empty track ID".to_string());
-    }
-
-    let read_cached = || -> Option<LyricsResult> {
-        let guard = lock_mutex(&state.lyrics_cache);
-        guard.get(&clean_id).and_then(|entry| {
-            let ttl = if entry.result.providers.is_empty() {
-                LYRICS_EMPTY_TTL
-            } else {
-                LYRICS_CACHE_TTL
-            };
-            if entry.cached_at.elapsed() < ttl {
-                Some(entry.result.clone())
-            } else {
-                None
-            }
-        })
-    };
-
-    if let Some(cached) = read_cached() {
-        return Ok(cached);
-    }
+    let clean_id = clean_lyrics_id(track_id)?.to_string();
 
     enum InflightChoice {
-        Fetch(tokio::sync::watch::Sender<Option<Result<LyricsResult, String>>>),
-        Wait(tokio::sync::watch::Receiver<Option<Result<LyricsResult, String>>>),
+        Fetch(LyricsSender),
+        Wait(LyricsReceiver),
     }
 
-    let choice = {
+    let (choice, generation) = {
         let mut inflight = lock_mutex(&state.lyrics_inflight);
-        if let Some(rx) = inflight.get(&clean_id) {
+
+        if let Some(cached) = read_cached_lyrics(state, &clean_id) {
+            return Ok(cached);
+        }
+
+        let generation = state
+            .lyrics_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let choice = if let Some(rx) = inflight
+            .get(&clean_id)
+            .filter(|rx| rx.has_changed().is_ok())
+        {
             InflightChoice::Wait(rx.clone())
         } else {
-            let (tx, rx) = tokio::sync::watch::channel(None);
+            let (tx, rx) = tokio::sync::watch::channel(LyricsUpdate::Pending);
             inflight.insert(clean_id.clone(), rx);
             InflightChoice::Fetch(tx)
-        }
+        };
+
+        (choice, generation)
     };
 
     match choice {
         InflightChoice::Fetch(tx) => {
             let res = match client_from_state(state) {
-                Ok(client) => client.get_lyrics(&clean_id, artist, title, duration_ms).await,
-                Err(e) => Err(e),
+                Ok(client) => {
+                    if !lyrics_generation_matches(state, generation) {
+                        return Err("Lyrics request expired".to_string());
+                    }
+
+                    client
+                        .get_lyrics_with_progress(
+                            &clean_id,
+                            artist,
+                            title,
+                            duration_ms,
+                            |progress| {
+                                if !lyrics_generation_matches(state, generation) {
+                                    return;
+                                }
+
+                                let progress = std::sync::Arc::new(progress);
+                                let _ = tx.send(LyricsUpdate::Preview(progress.clone()));
+
+                                if let Some(preview) = preview {
+                                    if lyrics_generation_matches(state, generation) {
+                                        preview.publish(&progress);
+                                    }
+                                }
+                            },
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
             };
+
+            let mut inflight = lock_mutex(&state.lyrics_inflight);
+
+            if !lyrics_generation_matches(state, generation) {
+                return Err("Lyrics request expired".to_string());
+            }
 
             if let Ok(ref lyrics) = res {
                 let mut cache = lock_mutex(&state.lyrics_cache);
-                cache.retain(|_, v| {
-                    let ttl = if v.result.providers.is_empty() {
-                        LYRICS_EMPTY_TTL
-                    } else {
-                        LYRICS_CACHE_TTL
-                    };
-                    v.cached_at.elapsed() < ttl
-                });
+                cache.retain(|_, v| lyrics_cache_is_fresh(v));
                 if cache.len() >= MAX_LYRICS_CACHE_ENTRIES && !cache.contains_key(&clean_id) {
                     if let Some(oldest_key) = cache
                         .iter()
@@ -555,24 +766,12 @@ async fn resolve_lyrics_cached(
                 );
             }
 
-            lock_mutex(&state.lyrics_inflight).remove(&clean_id);
-            let _ = tx.send(Some(res.clone()));
+            let _ = tx.send(LyricsUpdate::Complete(res.clone()));
+            inflight.remove(&clean_id);
             res
         }
-        InflightChoice::Wait(mut rx) => {
-            while rx.borrow().is_none() {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-            if let Some(res) = rx.borrow().clone() {
-                return res;
-            }
-            if let Some(cached) = read_cached() {
-                return Ok(cached);
-            }
-            let client = client_from_state(state)?;
-            client.get_lyrics(&clean_id, artist, title, duration_ms).await
+        InflightChoice::Wait(rx) => {
+            wait_for_lyrics(rx, state, generation, preview).await
         }
     }
 }
@@ -583,9 +782,21 @@ pub async fn get_lyrics(
     artist: String,
     title: String,
     duration_ms: u64,
+    preferred: String,
+    on_preview: tauri::ipc::Channel<LyricsResult>,
     state: State<'_, AppState>,
 ) -> Result<LyricsResult, String> {
-    resolve_lyrics_cached(&track_id, &artist, &title, duration_ms, &state).await
+    let preview = LyricsPreview::new(preferred, on_preview);
+
+    resolve_lyrics_cached(
+        &track_id,
+        &artist,
+        &title,
+        duration_ms,
+        &state,
+        Some(&preview),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -595,9 +806,18 @@ pub async fn prefetch_lyrics(
     title: String,
     duration_ms: u64,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let _ = resolve_lyrics_cached(&track_id, &artist, &title, duration_ms, &state).await;
-    Ok(())
+) -> Result<bool, String> {
+    let result = resolve_lyrics_cached(
+        &track_id,
+        &artist,
+        &title,
+        duration_ms,
+        &state,
+        None,
+    )
+    .await?;
+
+    Ok(result.plain_lyrics.is_some() || result.synced_lyrics.is_some() || !result.providers.is_empty())
 }
 
 #[tauri::command]
@@ -609,17 +829,18 @@ pub fn check_auth(state: State<'_, AppState>) -> bool {
 pub async fn search_tracks(
     query: String,
     search_type: Option<String>,
+    page: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let client = client_from_state(&state)?;
-    let tracks = client.search_tracks(&query, search_type.as_deref()).await?;
+    let tracks = client.search_tracks(&query, search_type.as_deref(), page).await?;
     serde_json::to_value(tracks).map_err(|e| format!("Serialization failed: {}", e))
 }
 
 #[tauri::command]
-pub async fn search_all(query: String, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+pub async fn search_all(query: String, page: Option<u32>, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let client = client_from_state(&state)?;
-    let results = client.search_all(&query).await?;
+    let results = client.search_all(&query, page).await?;
     serde_json::to_value(results).map_err(|e| format!("Serialization failed: {}", e))
 }
 
@@ -669,9 +890,10 @@ pub fn logout(state: State<'_, AppState>) -> Result<(), String> {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *session = None;
     }
+    state.playback.advance(&state.stream_cache);
     lock_mutex(&state.stream_cache).clear();
     lock_mutex(&state.prebuffer_cache).clear();
-    lock_mutex(&state.lyrics_cache).clear();
+    reset_lyrics_cache(&state);
     crate::api::stream::reset_file_info_cooldown();
     #[cfg(target_os = "linux")]
     if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
@@ -699,10 +921,11 @@ pub async fn get_album_with_tracks(
 #[tauri::command]
 pub async fn search_albums(
     query: String,
+    page: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::api::albums::SearchAlbumItem>, String> {
     let client = client_from_state(&state)?;
-    client.search_albums(&query).await
+    client.search_albums(&query, page).await
 }
 
 #[tauri::command]
@@ -824,6 +1047,47 @@ pub fn update_mpris_position(
 }
 
 #[tauri::command]
+pub fn get_system_stream_volume() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("pactl")
+            .args(["list", "sink-inputs"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for block in text.split("Sink Input #").skip(1) {
+            let is_wyandex = block.contains("application.name = \"wyandexmusic\"")
+                || block.contains("node.name = \"wyandexmusic\"");
+            if !is_wyandex || !block.contains("Corked: yes") {
+                continue;
+            }
+            if block.contains("Mute: yes") {
+                return Some(0);
+            }
+            let vol_pct = block
+                .lines()
+                .find(|l| l.trim_start().starts_with("Volume:"))
+                .and_then(|line| {
+                    line.split('%')
+                        .next()
+                        .and_then(|prefix| prefix.rsplit('/').next())
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                });
+            if let Some(pct) = vol_pct {
+                return Some(pct.min(100));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+#[tauri::command]
 pub fn update_mpris_volume(volume: f64, state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if let Some(ref tx) = *lock_mutex(&state.mpris_tx) {
@@ -843,4 +1107,225 @@ pub fn clear_mpris(state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(not(target_os = "linux"))]
     let _ = state;
     Ok(())
+}
+
+#[cfg(test)]
+mod lyrics_cache_tests {
+    use super::*;
+
+    fn empty_entry(age: std::time::Duration) -> crate::CachedLyrics {
+        crate::CachedLyrics {
+            result: LyricsResult {
+                plain_lyrics: None,
+                synced_lyrics: None,
+                providers: Vec::new(),
+            },
+            cached_at: std::time::Instant::now() - age,
+        }
+    }
+
+    #[test]
+    fn normalizes_track_ids() {
+        assert_eq!(clean_lyrics_id("123:456").unwrap(), "123");
+        assert_eq!(clean_lyrics_id(" 123 ").unwrap(), "123");
+        assert_eq!(clean_lyrics_id("123").unwrap(), "123");
+    }
+
+    #[test]
+    fn rejects_empty_track_ids() {
+        assert!(clean_lyrics_id("").is_err());
+        assert!(clean_lyrics_id("   ").is_err());
+        assert!(clean_lyrics_id(":456").is_err());
+    }
+
+    #[test]
+    fn accepts_fresh_empty_results() {
+        let entry = empty_entry(std::time::Duration::from_secs(1));
+        assert!(lyrics_cache_is_fresh(&entry));
+    }
+
+    #[test]
+    fn rejects_expired_empty_results() {
+        let entry = empty_entry(LYRICS_EMPTY_TTL + std::time::Duration::from_secs(1));
+        assert!(!lyrics_cache_is_fresh(&entry));
+    }
+
+    #[test]
+    fn preserves_independent_cache_limits() {
+        assert_eq!(MAX_LYRICS_CACHE_ENTRIES, 32);
+        assert_eq!(LYRICS_CACHE_TTL.as_secs(), 1800);
+        assert_eq!(LYRICS_EMPTY_TTL.as_secs(), 120);
+    }
+}
+
+#[cfg(test)]
+mod lyrics_update_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn result(text: &str) -> LyricsResult {
+        LyricsResult {
+            plain_lyrics: Some(text.to_string()),
+            synced_lyrics: None,
+            providers: Vec::new(),
+        }
+    }
+
+    fn preview_update() -> LyricsUpdate {
+        LyricsUpdate::Preview(Arc::new(
+            crate::api::lyrics::LyricsProgress::default(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn immediate_final_result() {
+        let (_tx, rx) = tokio::sync::watch::channel(
+            LyricsUpdate::Complete(Ok(result("ready"))),
+        );
+
+        let value = receive_lyrics_updates(
+            rx,
+            |_| panic!("unexpected preview"),
+            || true,
+        ).await.unwrap();
+
+        assert_eq!(value.plain_lyrics.as_deref(), Some("ready"));
+    }
+
+    #[tokio::test]
+    async fn preview_then_final() {
+        let (tx, rx) = tokio::sync::watch::channel(preview_update());
+        let seen = AtomicUsize::new(0);
+
+        let value = receive_lyrics_updates(
+            rx,
+            |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                assert!(tx.send(LyricsUpdate::Complete(
+                    Ok(result("full"))
+                )).is_ok());
+            },
+            || true,
+        ).await.unwrap();
+
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(value.plain_lyrics.as_deref(), Some("full"));
+    }
+
+    #[tokio::test]
+    async fn late_subscriber_receives_preview() {
+        let (tx, original) = tokio::sync::watch::channel(LyricsUpdate::Pending);
+        assert!(tx.send(preview_update()).is_ok());
+
+        let rx = original.clone();
+        let seen = AtomicBool::new(false);
+
+        let value = receive_lyrics_updates(
+            rx,
+            |_| {
+                seen.store(true, Ordering::SeqCst);
+                assert!(tx.send(LyricsUpdate::Complete(
+                    Ok(result("finished"))
+                )).is_ok());
+            },
+            || true,
+        ).await.unwrap();
+
+        assert!(seen.load(Ordering::SeqCst));
+        assert_eq!(value.plain_lyrics.as_deref(), Some("finished"));
+    }
+
+    #[tokio::test]
+    async fn multiple_receivers_share_final_result() {
+        let (tx, rx) = tokio::sync::watch::channel(LyricsUpdate::Pending);
+        let second = rx.clone();
+
+        assert!(tx.send(LyricsUpdate::Complete(
+            Ok(result("shared"))
+        )).is_ok());
+
+        let (a, b) = tokio::join!(
+            receive_lyrics_updates(rx, |_| {}, || true),
+            receive_lyrics_updates(second, |_| {}, || true),
+        );
+
+        assert_eq!(a.unwrap().plain_lyrics.as_deref(), Some("shared"));
+        assert_eq!(b.unwrap().plain_lyrics.as_deref(), Some("shared"));
+    }
+
+    #[tokio::test]
+    async fn expired_preview_rejected() {
+        let (_tx, rx) = tokio::sync::watch::channel(preview_update());
+
+        let value = receive_lyrics_updates(
+            rx,
+            |_| panic!("expired preview"),
+            || false,
+        ).await;
+
+        assert_eq!(value.unwrap_err(), "Lyrics request expired");
+    }
+
+    #[tokio::test]
+    async fn expired_final_rejected() {
+        let (_tx, rx) = tokio::sync::watch::channel(
+            LyricsUpdate::Complete(Ok(result("old"))),
+        );
+
+        let value = receive_lyrics_updates(
+            rx,
+            |_| panic!("unexpected preview"),
+            || false,
+        ).await;
+
+        assert_eq!(value.unwrap_err(), "Lyrics request expired");
+    }
+
+    #[tokio::test]
+    async fn closed_sender_does_not_hang() {
+        let (tx, rx) = tokio::sync::watch::channel(LyricsUpdate::Pending);
+        drop(tx);
+
+        let value = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            receive_lyrics_updates(rx, |_| {}, || true),
+        ).await.expect("receiver must finish");
+
+        assert_eq!(value.unwrap_err(), "Lyrics request interrupted");
+    }
+
+    #[tokio::test]
+    async fn final_error_is_forwarded() {
+        let (_tx, rx) = tokio::sync::watch::channel(
+            LyricsUpdate::Complete(Err("failed".to_string())),
+        );
+
+        let value = receive_lyrics_updates(
+            rx,
+            |_| panic!("unexpected preview"),
+            || true,
+        ).await;
+
+        assert_eq!(value.unwrap_err(), "failed");
+    }
+
+    #[tokio::test]
+    async fn expiration_after_preview_rejects_final() {
+        let (tx, rx) = tokio::sync::watch::channel(preview_update());
+        let current = AtomicBool::new(true);
+
+        let value = receive_lyrics_updates(
+            rx,
+            |_| {
+                current.store(false, Ordering::SeqCst);
+                assert!(tx.send(LyricsUpdate::Complete(
+                    Ok(result("stale"))
+                )).is_ok());
+            },
+            || current.load(Ordering::SeqCst),
+        ).await;
+
+        assert_eq!(value.unwrap_err(), "Lyrics request expired");
+    }
 }

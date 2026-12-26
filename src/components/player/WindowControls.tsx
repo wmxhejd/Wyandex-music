@@ -5,27 +5,25 @@ export default function WindowControls() {
   const appWindow = getCurrentWindow();
 
   return (
-    <div className="flex items-center space-x-1 select-none">
-    <button
-    onClick={() => appWindow.minimize()}
-    className="w-7 sm:w-8 h-6 sm:h-7 flex items-center justify-center rounded-md text-white/50 hover:text-white hover:bg-white/10 transition shrink-0"
-    >
-    <Minus className="w-3.5 h-3.5 aspect-square shrink-0" />
-    </button>
-
-    <button
-    onClick={() => appWindow.toggleMaximize()}
-    className="w-7 sm:w-8 h-6 sm:h-7 flex items-center justify-center rounded-md text-white/50 hover:text-white hover:bg-white/10 transition shrink-0"
-    >
-    <Square className="w-3 h-3 aspect-square shrink-0" />
-    </button>
-
-    <button
-    onClick={() => appWindow.close()}
-    className="w-7 sm:w-8 h-6 sm:h-7 flex items-center justify-center rounded-md text-white/50 hover:text-white hover:bg-red-500/80 transition shrink-0"
-    >
-    <X className="w-3.5 h-3.5 aspect-square shrink-0" />
-    </button>
+    <div className="flex items-center gap-0.5 select-none">
+      <button
+        onClick={() => appWindow.minimize()}
+        className="w-8 h-7 flex items-center justify-center rounded-md text-white/42 hover:text-white hover:bg-white/[0.08] transition cursor-pointer"
+      >
+        <Minus className="w-3.5 h-3.5 aspect-square shrink-0" />
+      </button>
+      <button
+        onClick={() => appWindow.toggleMaximize()}
+        className="w-8 h-7 flex items-center justify-center rounded-md text-white/42 hover:text-white hover:bg-white/[0.08] transition cursor-pointer"
+      >
+        <Square className="w-2.5 h-2.5 aspect-square shrink-0" />
+      </button>
+      <button
+        onClick={() => appWindow.close()}
+        className="w-8 h-7 flex items-center justify-center rounded-md text-white/42 hover:text-white hover:bg-rose-500/85 transition cursor-pointer"
+      >
+        <X className="w-3.5 h-3.5 aspect-square shrink-0" />
+      </button>
     </div>
   );
 }

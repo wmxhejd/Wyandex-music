@@ -65,13 +65,24 @@ function createState(): SavedPlaybackState {
 
 test("playback restores a sliced queue and adjusted index", () => {
   reset();
-  const state = createState();
+  const queue = Array.from({ length: 700 }, (_, index) => ({
+    id: String(index + 1),
+    title: "Track " + index,
+    artists: [{ id: 1, name: "Artist" }],
+    durationMs: 180000,
+  }));
+  const state: SavedPlaybackState = {
+    ...createState(),
+    track: queue[300],
+    queue,
+    queueIndex: 300,
+  };
   writeSavedPlayback(state);
   const saved = readSavedPlayback();
 
-  assert.equal(saved?.queue.length, 50);
-  assert.equal(saved?.queueIndex, 10);
-  assert.equal(saved?.queue[10].id, state.track.id);
+  assert.equal(saved?.queue.length, 500);
+  assert.equal(saved?.queueIndex, 100);
+  assert.equal(saved?.queue[100].id, state.track.id);
   assert.equal(saved?.currentTime, 12);
 });
 

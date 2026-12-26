@@ -1,4 +1,7 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import {
+  useState, useEffect, useRef, useMemo,
+  useLayoutEffect, useImperativeHandle, type Ref, type RefObject,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { History as HistoryIcon, Play, Heart, Search, ListMusic, Disc3, User } from "lucide-react";
 import TrackList from "./TrackList";
@@ -7,7 +10,22 @@ import { filterTracks } from "../utils/trackSearch";
 import { getCoverUrl } from "../utils/coverUrl";
 import { HistoryBlock, HistoryDay, Track } from "../types";
 
+export interface HistoryNavigationState {
+  selectedDate: string;
+  query: string;
+  visibleLimit: number;
+  scrollTop: number;
+  dateScrollLeft: number;
+}
+
+export interface HistoryNavigationHandle {
+  capture: () => HistoryNavigationState;
+}
+
 interface HistoryViewProps {
+  navigationRef: Ref<HistoryNavigationHandle>;
+  initialNavigation?: HistoryNavigationState;
+  scrollContainerRef: RefObject<HTMLElement | null>;
   onPlayTrack: (track: Track, tracks?: Track[], sourceTitle?: string) => void;
   onArtistClick?: (artistId: number) => void;
   onAlbumClick?: (albumId: number) => void;
@@ -17,8 +35,36 @@ const HISTORY_PAGE_SIZE = 25;
 const HISTORY_CACHE_TTL_MS = 20_000;
 let historyCache: { days: HistoryDay[]; fetchedAt: number } | null = null;
 
+let historyCacheGeneration = 0;
+let historyInflight: Promise<void> | null = null;
+
 export function clearHistoryCache(): void {
+  historyCacheGeneration += 1;
   historyCache = null;
+  historyInflight = null;
+}
+
+export function preloadHistoryCache(): Promise<void> {
+  if (isHistoryCacheFresh()) return Promise.resolve();
+  if (historyInflight) return historyInflight;
+  const generation = historyCacheGeneration;
+  const req = invoke<HistoryDay[]>("get_music_history_grouped")
+    .then((serverDays) => {
+      if (generation !== historyCacheGeneration || !Array.isArray(serverDays)) return;
+      historyCache = { days: serverDays, fetchedAt: Date.now() };
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (historyInflight === req) historyInflight = null;
+    });
+  historyInflight = req;
+  return req;
+}
+
+function isHistoryCacheFresh(): boolean {
+  if (!historyCache) return false;
+  const age = Date.now() - historyCache.fetchedAt;
+  return age >= 0 && age < HISTORY_CACHE_TTL_MS;
 }
 
 function toLocalIsoDate(date: Date): string {
@@ -170,45 +216,106 @@ function ContextAvatar({ block }: { block: HistoryBlock }) {
   );
 }
 
-export default function HistoryView({ onPlayTrack, onArtistClick, onAlbumClick }: HistoryViewProps) {
+export default function HistoryView({
+  onPlayTrack, onArtistClick, onAlbumClick,
+  navigationRef, initialNavigation, scrollContainerRef,
+}: HistoryViewProps) {
+  const [initial] = useState(() => initialNavigation);
   const [days, setDays] = useState<HistoryDay[]>(() => historyCache?.days ?? []);
-  const [selectedDate, setSelectedDate] = useState<string>("all");
+  const [selectedDate, setSelectedDate] = useState(
+    () => initial?.selectedDate ?? "all"
+  );
   const [loading, setLoading] = useState(() => !historyCache);
   const [error, setError] = useState("");
-  const [query, setQuery] = useState("");
-  const [visibleLimit, setVisibleLimit] = useState(HISTORY_PAGE_SIZE);
+  const [query, setQuery] = useState(() => initial?.query ?? "");
+  const [visibleLimit, setVisibleLimit] = useState(
+    () => Math.max(HISTORY_PAGE_SIZE, initial?.visibleLimit ?? HISTORY_PAGE_SIZE)
+  );
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const dateStripRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollRef = useRef<number | null>(initial?.scrollTop ?? 0);
+  const pendingDateLeftRef = useRef<number | null>(initial?.dateScrollLeft ?? 0);
+  const previousFilterRef = useRef({ query, selectedDate });
+
+  useImperativeHandle(navigationRef, () => ({
+    capture: () => ({
+      selectedDate,
+      query,
+      visibleLimit,
+      scrollTop: Math.max(
+        0, pendingScrollRef.current ?? scrollContainerRef.current?.scrollTop ?? 0
+      ),
+      dateScrollLeft: Math.max(
+        0, pendingDateLeftRef.current ?? dateStripRef.current?.scrollLeft ?? 0
+      ),
+    }),
+  }), [selectedDate, query, visibleLimit, scrollContainerRef]);
 
   useEffect(() => {
-    let cancelled = false;
-    const isFresh = historyCache && Date.now() - historyCache.fetchedAt < HISTORY_CACHE_TTL_MS;
-    if (isFresh) {
+    if (isHistoryCacheFresh()) {
       setLoading(false);
       return;
     }
-
-    if (!historyCache) setLoading(true);
+    let cancelled = false;
+    const generation = historyCacheGeneration;
+    if (!historyCache) {
+      setLoading(true);
+    }
     setError("");
-    invoke<HistoryDay[]>("get_music_history_grouped")
-      .then((serverDays) => {
+    queueMicrotask(async () => {
+      if (cancelled) return;
+      try {
+        const serverDays = await invoke<HistoryDay[]>("get_music_history_grouped");
+        if (cancelled || generation !== historyCacheGeneration) return;
+        if (!Array.isArray(serverDays)) throw new Error("Некорректная история");
         historyCache = { days: serverDays, fetchedAt: Date.now() };
-        if (!cancelled) setDays(serverDays);
-      })
-      .catch((err) => {
-        if (!cancelled && !historyCache) setError(String(err));
-      })
-      .finally(() => {
+        setDays(serverDays);
+      } catch (err) {
+        if (!cancelled && generation === historyCacheGeneration && !historyCache) {
+          setError(String(err));
+        }
+      } finally {
         if (!cancelled) setLoading(false);
-      });
-
+      }
+    });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const previous = previousFilterRef.current;
+    if (previous.query === query && previous.selectedDate === selectedDate) return;
+    previousFilterRef.current = { query, selectedDate };
+    pendingScrollRef.current = null;
+    pendingDateLeftRef.current = null;
     setVisibleLimit(HISTORY_PAGE_SIZE);
   }, [query, selectedDate]);
+
+  useLayoutEffect(() => {
+    if (loading || error) return;
+    if (selectedDate !== "all" && !days.some((d) => d.date === selectedDate)) {
+      pendingScrollRef.current = 0;
+      pendingDateLeftRef.current = 0;
+      previousFilterRef.current = { query, selectedDate: "all" };
+      setSelectedDate("all");
+      setVisibleLimit(HISTORY_PAGE_SIZE);
+      return;
+    }
+    const strip = dateStripRef.current;
+    if (pendingDateLeftRef.current !== null) {
+      if (strip) strip.scrollLeft = Math.max(0, pendingDateLeftRef.current);
+      pendingDateLeftRef.current = null;
+    }
+    const container = scrollContainerRef.current;
+    const target = pendingScrollRef.current;
+    if (!container || target === null) return;
+    pendingScrollRef.current = null;
+    container.scrollTo({
+      top: Math.min(Math.max(0, target), Math.max(0, container.scrollHeight - container.clientHeight)),
+      behavior: "instant",
+    });
+  }, [loading, days, selectedDate, query, error, scrollContainerRef]);
 
   const scopedDays = useMemo(() => {
     if (selectedDate === "all") return days;
@@ -262,18 +369,22 @@ export default function HistoryView({ onPlayTrack, onArtistClick, onAlbumClick }
 
   useEffect(() => {
     const node = sentinelRef.current;
-    if (!node) return;
+    if (!node || loading) return;
+    let cancelled = false;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
+        if (!cancelled && entries.some((e) => e.isIntersecting)) {
           setVisibleLimit((c) => Math.min(allFilteredTracks.length, c + HISTORY_PAGE_SIZE));
         }
       },
       { rootMargin: "320px 0px" }
     );
     observer.observe(node);
-    return () => observer.disconnect();
-  }, [visibleLimit, allFilteredTracks.length]);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+  }, [visibleLimit, allFilteredTracks.length, loading, selectedDate, query]);
 
   const handleContextClick = (block: HistoryBlock) => {
     if (block.contextType === "artist" && block.contextId && onArtistClick) {
@@ -285,7 +396,7 @@ export default function HistoryView({ onPlayTrack, onArtistClick, onAlbumClick }
     }
   };
 
-  if (loading && days.length === 0) {
+  if (loading && (days.length === 0 || initial !== undefined)) {
     return (
       <div className="flex items-center justify-center py-32">
         <div className="w-10 h-10 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin" />
@@ -295,7 +406,7 @@ export default function HistoryView({ onPlayTrack, onArtistClick, onAlbumClick }
 
   return (
     <div className="space-y-6 sm:space-y-8 select-none max-w-5xl pb-14">
-      <div className="flex items-center space-x-4 sm:space-x-5">
+      <div className="nx-hero flex items-center space-x-4 sm:space-x-5">
         <div className="w-12 h-12 sm:w-16 sm:h-16 aspect-square rounded-2xl sm:rounded-3xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-[0_0_35px_rgba(6,182,212,0.45)] shrink-0">
           <HistoryIcon className="w-6 h-6 sm:w-8 sm:h-8 aspect-square text-white shrink-0" />
         </div>
@@ -309,7 +420,7 @@ export default function HistoryView({ onPlayTrack, onArtistClick, onAlbumClick }
       {totalUnfilteredCount > 0 ? (
         <div className="space-y-6">
           {days.length > 1 && (
-            <div className="flex items-center space-x-6 border-b border-white/10 overflow-x-auto">
+            <div ref={dateStripRef} className="nx-tabs flex items-center space-x-6 border-b border-white/10 overflow-x-auto">
               <button
                 onClick={() => setSelectedDate("all")}
                 className={`relative pb-2.5 text-xs sm:text-sm font-bold transition-colors shrink-0 cursor-pointer ${

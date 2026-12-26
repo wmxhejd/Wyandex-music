@@ -1,4 +1,4 @@
-import { Play, Pause, SkipBack, SkipForward, Repeat, Shuffle } from "lucide-react";
+import { Play, Pause, SkipBack, SkipForward, Repeat, Repeat1, Shuffle } from "lucide-react";
 
 interface PlaybackControlsProps {
   isPlaying: boolean;
@@ -23,55 +23,51 @@ export default function PlaybackControls({
   onRepeatToggle,
   onShuffleToggle,
 }: PlaybackControlsProps) {
+
   return (
-    <div className="flex items-center space-x-3 sm:space-x-4">
-    <button
-    onClick={onShuffleToggle}
-    className={`transition shrink-0 p-1 ${shuffle ? "text-primary" : "text-white/40 hover:text-white"}`}
-    >
-    <Shuffle className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
-    </button>
+    <div className="flex items-center gap-3 sm:gap-4">
+      <button
+        onClick={onShuffleToggle}
+        data-tip={shuffle ? "Перемешать: вкл" : "Перемешать"}
+        className={`nx-bare-btn ${shuffle ? "text-white nx-active-dot" : "text-white/62 hover:text-white"}`}
+      >
+        <Shuffle className="w-[18px] h-[18px] aspect-square shrink-0" />
+      </button>
 
-    <button
-    onClick={onPrev}
-    className="text-white hover:text-primary transition shrink-0 p-1"
-    >
-    <SkipBack className="w-5 h-5 sm:w-6 sm:h-6 aspect-square shrink-0" />
-    </button>
+      <button
+        onClick={onPrev}
+        className="nx-bare-btn text-white/90 hover:text-white"
+      >
+        <SkipBack className="w-5 h-5 aspect-square shrink-0" fill="currentColor" />
+      </button>
 
-    <button
-    onClick={onPlayPause}
-    className="w-10 h-10 sm:w-12 sm:h-12 aspect-square rounded-full bg-white text-black flex items-center justify-center hover:scale-105 active:scale-95 transition-transform shrink-0"
-    >
-    {loading ? (
-      <div className="w-4 h-4 border-2 border-black border-t-transparent rounded-full animate-spin shrink-0" />
-    ) : isPlaying ? (
-      <Pause className="w-5 h-5 sm:w-6 sm:h-6 aspect-square shrink-0" fill="currentColor" />
-    ) : (
-      <Play className="w-5 h-5 sm:w-6 sm:h-6 aspect-square shrink-0 translate-x-0.5" fill="currentColor" />
-    )}
-    </button>
+      <button
+        onClick={onPlayPause}
+        className="nx-play-bare w-10 h-10 shrink-0"
+      >
+        {loading ? (
+          <div className="w-5 h-5 border-2 border-[#ffcc00] border-t-transparent rounded-full animate-spin shrink-0" />
+        ) : isPlaying ? (
+          <Pause className="w-6 h-6 aspect-square shrink-0" fill="currentColor" />
+        ) : (
+          <Play className="w-6 h-6 aspect-square shrink-0 translate-x-[1px]" fill="currentColor" />
+        )}
+      </button>
 
-    <button
-    onClick={onNext}
-    className="text-white hover:text-primary transition shrink-0 p-1"
-    >
-    <SkipForward className="w-5 h-5 sm:w-6 sm:h-6 aspect-square shrink-0" />
-    </button>
+      <button
+        onClick={onNext}
+        className="nx-bare-btn text-white/90 hover:text-white"
+      >
+        <SkipForward className="w-5 h-5 aspect-square shrink-0" fill="currentColor" />
+      </button>
 
-    <button
-    onClick={onRepeatToggle}
-    className={`relative p-1.5 rounded-full shrink-0 transition-all ${
-      repeat
-      ? "text-primary bg-primary/20 ring-1 ring-primary/40 shadow-[0_0_12px_rgba(255,204,0,0.3)]"
-      : "text-white/40 hover:text-white"
-    }`}
-    >
-    <Repeat className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
-    {repeat && (
-      <span className="absolute bottom-0.5 left-1/2 -translate-x-1/2 w-1 h-1 bg-primary rounded-full" />
-    )}
-    </button>
+      <button
+        onClick={onRepeatToggle}
+        data-tip={repeat ? "Повтор: вкл" : "Повтор"}
+        className={`nx-bare-btn ${repeat ? "text-white nx-active-dot" : "text-white/62 hover:text-white"}`}
+      >
+        {repeat ? <Repeat1 className="w-[18px] h-[18px] aspect-square shrink-0" /> : <Repeat className="w-[18px] h-[18px] aspect-square shrink-0" />}
+      </button>
     </div>
   );
 }

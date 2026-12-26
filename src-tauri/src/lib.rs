@@ -28,6 +28,7 @@ pub struct CachedLyrics {
 }
 
 pub struct AppState {
+    pub playback: proxy::PlaybackEpoch,
     pub http_client: reqwest::Client,
     pub stream_client: reqwest::Client,
     pub config: Arc<Mutex<YandexConfig>>,
@@ -36,8 +37,9 @@ pub struct AppState {
     pub fonts_cache: Mutex<Option<Vec<String>>>,
     pub stream_cache: Arc<Mutex<HashMap<String, CachedStreamInfo>>>,
     pub prebuffer_cache: Arc<Mutex<HashMap<String, PrebufferedHead>>>,
+    pub lyrics_generation: std::sync::atomic::AtomicU64,
     pub lyrics_cache: Arc<Mutex<HashMap<String, CachedLyrics>>>,
-    pub lyrics_inflight: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Result<models::LyricsResult, String>>>>>>, 
+    pub(crate) lyrics_inflight: Arc<Mutex<HashMap<String, commands::LyricsReceiver>>>,
     pub proxy_port: u16,
     #[cfg(target_os = "linux")]
     pub mpris_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<mpris::MprisCommand>>>,
@@ -69,12 +71,15 @@ pub fn run() {
     let stream_client = build_stream_client();
 
     let shared_config = Arc::new(Mutex::new(config));
+    let playback = proxy::PlaybackEpoch::new();
     let stream_cache = Arc::new(Mutex::new(HashMap::new()));
     let prebuffer_cache = Arc::new(Mutex::new(HashMap::new()));
     let lyrics_cache = Arc::new(Mutex::new(HashMap::new()));
     let lyrics_inflight = Arc::new(Mutex::new(HashMap::new()));
 
     let proxy_port = tauri::async_runtime::block_on(start_proxy_server(ProxyContext {
+        playback: playback.clone(),
+        request_epoch: None,
         http_client: http_client.clone(),
         stream_client: stream_client.clone(),
         config: Arc::clone(&shared_config),
@@ -83,6 +88,7 @@ pub fn run() {
     }));
 
     let app_state = AppState {
+        playback,
         http_client,
         stream_client,
         config: shared_config,
@@ -91,6 +97,7 @@ pub fn run() {
         fonts_cache: Mutex::new(None),
         stream_cache,
         prebuffer_cache,
+        lyrics_generation: std::sync::atomic::AtomicU64::new(0),
         lyrics_cache,
         lyrics_inflight,
         proxy_port,
@@ -204,12 +211,15 @@ pub fn run() {
             commands::save_token,
             commands::get_account_info,
             commands::get_stream_url,
+            proxy::activate_playback,
             commands::prefetch_track,
             commands::get_music_history,
             commands::get_music_history_grouped,
             commands::send_play,
             commands::get_liked_tracks,
             commands::get_liked_track_ids,
+            commands::get_liked_track_index,
+            commands::get_liked_track_batch,
             commands::get_playlists,
             commands::get_playlist_tracks,
             commands::search_tracks,
@@ -222,6 +232,7 @@ pub fn run() {
             commands::unlike_track,
             commands::toggle_like_track,
             commands::check_is_liked,
+            commands::get_ready_lyrics,
             commands::get_lyrics,
             commands::prefetch_lyrics,
             commands::check_auth,
@@ -236,6 +247,7 @@ pub fn run() {
             commands::update_mpris_playback,
             commands::update_mpris_position,
             commands::update_mpris_volume,
+            commands::get_system_stream_volume,
             commands::clear_mpris,
         ])
         .run(tauri::generate_context!())

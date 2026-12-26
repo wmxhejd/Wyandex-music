@@ -1,5 +1,9 @@
+import ArtistLinks from "../ArtistLinks";
+import SmoothCover from "../SmoothCover";
+import type { Artist } from "../../types";
+import type { PlaybackClock } from "../../utils/playbackTime";
 import { useState, useEffect } from "react";
-import { ChevronDown, FileText } from "lucide-react";
+import { ChevronDown, FileText, ListMusic } from "lucide-react";
 import CoverOverlay from "./CoverOverlay";
 import KaraokeLyricsView from "./KaraokeLyricsView";
 import ProgressBar from "./ProgressBar";
@@ -13,11 +17,12 @@ import { useCoverColors } from "../../hooks/useCoverColors";
 interface ExpandedPlayerProps {
   title: string;
   artistNames: string;
+  artists: Artist[];
   coverUrl?: string;
   isPlaying: boolean;
   repeat: boolean;
   trackIsLiked: boolean;
-  currentTime: number;
+  playbackClock: PlaybackClock;
   duration: number;
   volume: number;
   onVolumeChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
@@ -26,6 +31,7 @@ interface ExpandedPlayerProps {
   lyricsMode: "karaoke" | "plain";
   setLyricsMode: (mode: "karaoke" | "plain") => void;
   lyricsLoading: boolean;
+  lyricsChecking: boolean;
   parsedLyrics: LyricLine[];
   plainLyrics?: string | null;
   currentLineIndex: number;
@@ -38,26 +44,29 @@ interface ExpandedPlayerProps {
   currentProvider: string;
   onSelectProvider: (source: string) => void;
   onClose: () => void;
+  onOpenQueue?: () => void;
   onPrev: () => void;
   onPlayPause: () => void;
   onNext: () => void;
   onLikeClick: (e: React.MouseEvent) => void;
   onRepeatToggle: () => void;
   onToggleLyricsColumn: () => void;
-  onArtistClick?: () => void;
+  onArtistClick?: (artistId: number) => void;
   onSeek: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onLineClick: (time: number) => void;
   onTrackContextMenu?: (e: React.MouseEvent) => void;
+  isClosing?: boolean;
 }
 
 export default function ExpandedPlayer({
   title,
   artistNames,
+  artists,
   coverUrl,
   isPlaying,
   repeat,
   trackIsLiked,
-  currentTime,
+  playbackClock,
   duration,
   volume,
   onVolumeChange,
@@ -66,6 +75,7 @@ export default function ExpandedPlayer({
   lyricsMode,
   setLyricsMode,
   lyricsLoading,
+  lyricsChecking,
   parsedLyrics,
   plainLyrics,
   currentLineIndex,
@@ -78,6 +88,7 @@ export default function ExpandedPlayer({
   currentProvider,
   onSelectProvider,
   onClose,
+  onOpenQueue,
   onPrev,
   onPlayPause,
   onNext,
@@ -88,8 +99,20 @@ export default function ExpandedPlayer({
   onSeek,
   onLineClick,
   onTrackContextMenu,
+  isClosing = false,
 }: ExpandedPlayerProps) {
   const colors = useCoverColors(coverUrl, `${title}-${artistNames}`);
+  const [topActive, setTopActive] = useState(true);
+  useEffect(() => {
+    const onFocus = () => setTopActive(true);
+    const onBlur = () => setTopActive(false);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
 
   const [masterAuraEnabled, setMasterAuraEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem("wyandexmusic_aura_master_enabled");
@@ -174,136 +197,204 @@ export default function ExpandedPlayer({
   const effectiveBrightness = Math.round(masterBrightness * (expandedCfg ? (expandedCfg.brightness ?? 100) / 100 : 1));
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[#07070a] overflow-hidden select-none animate-in fade-in duration-200">
-    <AuraBackground
-    colors={colors}
-    isPlaying={isPlaying}
-    position={showLyricsColumn ? "left" : "center"}
-    brightness={effectiveBrightness}
-    glowEnabled={glowEnabled}
-    cosmosEnabled={tabCosmosEnabled}
-    transitionDuration={transitionDuration}
-    animSpeed={animSpeed}
-    />
-
-    <div data-tauri-drag-region className="h-10 sm:h-12 flex items-center justify-between px-4 sm:px-6 z-20 flex-shrink-0">
-    <div data-tauri-drag-region className="flex-1 h-full" />
-    <div className="flex items-center space-x-2.5 sm:space-x-3 pointer-events-auto">
-    <WindowControls />
-    <div className="w-[1px] h-3.5 bg-white/10" />
-    <button
-    onClick={onClose}
-    className="w-7 h-7 sm:w-8 sm:h-8 aspect-square rounded-full bg-white/10 hover:bg-white/20 text-white transition-all transform hover:scale-105 active:scale-95 flex items-center justify-center shrink-0"
-    >
-    <ChevronDown className="w-4 h-4 sm:w-4.5 sm:h-4.5 aspect-square shrink-0" />
-    </button>
-    </div>
-    </div>
-
-    <div className="flex-1 flex flex-row items-center justify-center px-4 sm:px-8 pb-4 overflow-hidden relative z-10 min-h-0 w-full h-full">
-    <div className={`h-full ${showLyricsColumn ? "w-5/12 max-w-sm sm:max-w-md lg:max-w-lg" : "w-full max-w-md lg:max-w-xl"} shrink-0 flex flex-col items-center justify-center p-2 sm:p-5 text-center select-none min-h-0 overflow-hidden`}>
-    <div className="relative group mb-3.5 sm:mb-5 rounded-2xl sm:rounded-3xl overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.8)] border border-white/10 flex-shrink aspect-square w-[15rem] h-[15rem] sm:w-[19rem] sm:h-[19rem] md:w-[23rem] md:h-[23rem] max-w-[80vw] max-h-[39vh]">
-    {coverUrl ? (
-      <img src={coverUrl} alt={title} className="w-full h-full object-cover transition-[filter] duration-300" style={{ filter: `brightness(${coverBrightness}%)` }} />
-    ) : (
-      <div className="w-full h-full bg-gradient-to-br from-primary/30 to-cyber-purple/30" />
-    )}
-
-    <CoverOverlay
-    isPlaying={isPlaying}
-    repeat={repeat}
-    trackIsLiked={trackIsLiked}
-    hasLyrics={hasLyrics}
-    showLyricsColumn={showLyricsColumn}
-    title={title}
-    artistNames={artistNames}
-    onPrev={onPrev}
-    onPlayPause={onPlayPause}
-    onNext={onNext}
-    onLikeClick={onLikeClick}
-    onRepeatToggle={onRepeatToggle}
-    onToggleLyricsColumn={onToggleLyricsColumn}
-    onArtistClick={onArtistClick}
-    lyricsMode={lyricsMode}
-    onSetLyricsMode={setLyricsMode}
-    hasSynced={hasSynced}
-    hasPlain={hasPlain}
-    providers={providers}
-    currentProvider={currentProvider}
-    onSelectProvider={onSelectProvider}
-    />
-    </div>
-
-    <h1 onContextMenu={onTrackContextMenu} className="text-base sm:text-xl md:text-2xl font-extrabold text-white leading-normal py-0.5 mb-0.5 max-w-full truncate shrink-0 px-2">
-    {title}
-    </h1>
-    <p
-    onClick={onArtistClick}
-    className="text-xs sm:text-sm md:text-base text-white/50 hover:text-primary font-medium max-w-full truncate mb-3.5 shrink-0 cursor-pointer transition px-2"
-    >
-    {artistNames}
-    </p>
-
-    <div className="w-full max-w-xs sm:max-w-sm shrink-0 flex flex-col items-center space-y-2">
-    <ProgressBar
-    currentTime={currentTime}
-    duration={duration}
-    onSeek={onSeek}
-    maxWidth="max-w-full"
-    />
-    <VolumeSlider
-    volume={volume}
-    onVolumeChange={onVolumeChange}
-    isDraggingRef={isDraggingRef}
-    />
-    </div>
-    </div>
-
-    {showLyricsColumn && (
     <div
-    ref={lyricsContainerRef}
-    className="h-full flex-1 w-7/12 px-6 sm:px-12 py-4 overflow-y-auto flex flex-col items-center justify-start text-center relative min-h-0 animate-in fade-in duration-150"
+      onMouseEnter={() => setTopActive(true)}
+      onMouseLeave={() => setTopActive(false)}
+      className={`fixed inset-0 z-50 flex flex-col bg-[#060609] overflow-hidden select-none ${isClosing ? "nx-expand-out pointer-events-none" : "nx-expand-in"}`}
     >
-    {lyricsLoading ? (
-      <div className="m-auto flex flex-col items-center justify-center space-y-3">
-      <div className="w-8 h-8 border-3 border-[#ffcc00] border-t-transparent rounded-full animate-spin" />
-      <p className="text-white/50 text-xs">Загрузка текста...</p>
-      </div>
-    ) : lyricsMode === "karaoke" && parsedLyrics.length > 0 ? (
-      <KaraokeLyricsView
-      lyrics={parsedLyrics}
-      currentLineIndex={currentLineIndex}
-      activeLineRef={activeLineRef}
-      onLineClick={onLineClick}
+      <AuraBackground
+        overlay
+        colors={colors}
+        isPlaying={isPlaying}
+        position={showLyricsColumn ? "left" : "center"}
+        brightness={effectiveBrightness}
+        glowEnabled={glowEnabled}
+        cosmosEnabled={tabCosmosEnabled}
+        transitionDuration={transitionDuration}
+        animSpeed={animSpeed}
       />
-    ) : plainLyrics ? (
-      <div className="m-auto max-w-xl py-6 w-full">
-      <div className="space-y-2 text-center">
-      {plainLyrics.split(/\r?\n/).map((line, idx) => {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          return <div key={idx} className="h-3" />;
-        }
-        return (
-          <p
-          key={idx}
-          className="text-sm sm:text-lg md:text-xl text-white font-medium tracking-wide leading-relaxed"
+
+      <div
+        data-tauri-drag-region
+        className={`fixed top-0 left-0 right-0 h-12 flex items-center justify-between px-4 sm:px-6 z-30 transition-opacity duration-300 ${
+          topActive ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+      >
+        <button
+          onClick={onClose}
+          className="nx-bare-btn text-white/60 hover:text-white pointer-events-auto"
+        >
+          <ChevronDown style={{ width: 22, height: 22 }} />
+        </button>
+
+        <div data-tauri-drag-region className="flex-1 h-full" />
+
+        <div className="flex items-center gap-2 pointer-events-auto">
+          {onOpenQueue && (
+            <button
+              type="button"
+              onClick={onOpenQueue}
+              data-tip="Очередь"
+              className="nx-bare-btn text-white/60 hover:text-white"
+            >
+              <ListMusic style={{ width: 18, height: 18 }} />
+            </button>
+          )}
+          <WindowControls />
+        </div>
+      </div>
+
+      <div className="flex-1 flex flex-row items-center justify-center w-full h-full overflow-hidden relative z-10 min-h-0 px-6 sm:px-10">
+        <div
+          style={{
+            transition: "width 540ms cubic-bezier(0.22, 1, 0.36, 1), transform 540ms cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
+          className={`h-full shrink-0 flex flex-col items-center justify-center text-center min-h-0 ${
+            showLyricsColumn ? "w-[44%] pr-4 sm:pr-8" : "w-full max-w-[38rem]"
+          }`}
+        >
+          <div
+            className="relative group rounded-2xl overflow-hidden border border-white/[0.12] aspect-square nx-cover-glow mb-6"
+            style={
+              {
+                width: showLyricsColumn
+                  ? "clamp(210px, min(58vh, 36vw), 520px)"
+                  : "clamp(230px, min(62vh, 52vw), 540px)",
+                transition:
+                  "width 540ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 500ms ease",
+                "--cover-glow": colors.c1,
+              } as React.CSSProperties
+            }
           >
-          {trimmed}
-          </p>
-        );
-      })}
+            {coverUrl ? (
+              <SmoothCover
+                src={coverUrl}
+                alt={title}
+                className="w-full h-full object-cover transition-[filter] duration-300"
+                style={{ filter: `brightness(${coverBrightness}%)` }}
+              />
+            ) : (
+              <div className="w-full h-full bg-white/[0.04]" />
+            )}
+
+            <CoverOverlay
+              isPlaying={isPlaying}
+              repeat={repeat}
+              trackIsLiked={trackIsLiked}
+              hasLyrics={hasLyrics}
+              showLyricsColumn={showLyricsColumn}
+              title={title}
+              artistNames={artistNames}
+              artists={artists}
+              onPrev={onPrev}
+              onPlayPause={onPlayPause}
+              onNext={onNext}
+              onLikeClick={onLikeClick}
+              onRepeatToggle={onRepeatToggle}
+              onToggleLyricsColumn={onToggleLyricsColumn}
+              onArtistClick={onArtistClick}
+              lyricsMode={lyricsMode}
+              onSetLyricsMode={setLyricsMode}
+              hasSynced={hasSynced}
+              hasPlain={hasPlain}
+              providers={providers}
+              currentProvider={currentProvider}
+              onSelectProvider={onSelectProvider}
+            />
+          </div>
+
+          <div key={title} className="w-full max-w-[30rem] px-2 mb-4 nx-text-swap">
+            <h1
+              onContextMenu={onTrackContextMenu}
+              className="text-xl sm:text-2xl font-bold text-white tracking-[-0.02em] leading-snug truncate"
+            >
+              {title}
+            </h1>
+            <p className="text-sm sm:text-base text-white/48 font-medium truncate mt-0.5">
+              <ArtistLinks artists={artists} fallback={artistNames} onArtistClick={onArtistClick} />
+            </p>
+          </div>
+
+          <div
+            className="w-full flex flex-col items-center gap-3"
+            style={{
+              maxWidth: showLyricsColumn
+                ? "clamp(210px, min(58vh, 36vw), 520px)"
+                : "clamp(230px, min(62vh, 52vw), 540px)",
+              transition: "max-width 540ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          >
+            <ProgressBar
+              playbackClock={playbackClock}
+              duration={duration}
+              onSeek={onSeek}
+              maxWidth="max-w-full"
+            />
+            <div
+              className="opacity-100"
+            >
+              <VolumeSlider
+                volume={volume}
+                onVolumeChange={onVolumeChange}
+                isDraggingRef={isDraggingRef}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div
+          style={{
+            width: showLyricsColumn ? "56%" : "0%",
+            opacity: showLyricsColumn ? 1 : 0,
+            transform: showLyricsColumn ? "translate3d(0, 0, 0)" : "translate3d(28px, 0, 0)",
+            transition:
+              "width 480ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms cubic-bezier(0.22, 1, 0.36, 1) 80ms, transform 480ms cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
+          className={`h-full min-h-0 overflow-hidden shrink-0 ${
+            showLyricsColumn ? "pointer-events-auto" : "pointer-events-none"
+          }`}
+        >
+          <div
+            ref={lyricsContainerRef}
+            style={{ width: "calc(56vw - 3rem)", flexShrink: 0 }} className="h-full overflow-y-auto flex flex-col items-center justify-start relative min-h-0 px-2 sm:px-6 nx-lyrics-mask"
+          >
+            {lyricsChecking ? null : lyricsLoading ? (
+              <div className="m-auto flex flex-col items-center justify-center">
+                <div className="w-6 h-6 border-2 border-white/80 border-t-transparent rounded-full animate-spin" />
+              </div>
+            ) : lyricsMode === "karaoke" && parsedLyrics.length > 0 ? (
+              <KaraokeLyricsView
+                lyrics={parsedLyrics}
+                currentLineIndex={currentLineIndex}
+                activeLineRef={activeLineRef}
+                onLineClick={onLineClick}
+                playbackClock={playbackClock}
+                isOpen={showLyricsColumn}
+                isPlaying={isPlaying}
+              />
+            ) : plainLyrics ? (
+              <div className="my-auto max-w-[40rem] py-[18vh] w-full text-center px-4">
+                <div className="space-y-4">
+                  {plainLyrics.split(/\r?\n/).map((line, idx) => {
+                    const trimmed = line.trim();
+                    if (!trimmed) return <div key={idx} className="h-4" />;
+                    return (
+                      <p key={idx} className="text-[clamp(1.1rem,1.8vw,1.65rem)] text-white/86 font-semibold leading-relaxed">
+                        {trimmed}
+                      </p>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="m-auto text-center">
+                <FileText className="w-9 h-9 text-white/20 mx-auto mb-2 aspect-square shrink-0" />
+                <p className="text-sm text-white/40">Текст песни не найден</p>
+              </div>
+            )}
+          </div>
+        </div>
       </div>
-      </div>
-    ) : (
-      <div className="m-auto text-center">
-      <FileText className="w-10 h-10 text-white/20 mx-auto mb-2 aspect-square shrink-0" />
-      <p className="text-sm sm:text-base text-white/50">Текст песни не найден</p>
-      </div>
-    )}
-    </div>
-    )}
-    </div>
     </div>
   );
 }

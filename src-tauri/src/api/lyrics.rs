@@ -166,6 +166,133 @@ fn extract_plain_from_lrc(lrc: &str) -> String {
     result.join("\n")
 }
 
+fn lyrics_search_queries(
+    clean_artist: &str,
+    clean_title: &str,
+    artist: &str,
+    title: &str,
+) -> Vec<String> {
+    let cleaned = format!("{} {}", clean_artist, clean_title);
+    let original = format!("{} {}", artist, title);
+    if cleaned == original {
+        vec![cleaned]
+    } else {
+        vec![cleaned, original]
+    }
+}
+
+const LYRICS_SOURCES: [(&str, &str); 6] = [
+    ("yandex", "Яндекс Музыка"),
+    ("lrclib", "LRCLIB"),
+    ("netease", "NetEase Cloud"),
+    ("kugou", "KuGou Music"),
+    ("karalyr", "Karalyr"),
+    ("lyricsovh", "Lyrics.ovh"),
+];
+
+#[derive(Clone, Default)]
+pub(crate) struct LyricsProgress {
+    completed: [bool; 6],
+    providers: [Option<ProviderLyrics>; 6],
+}
+
+impl LyricsProgress {
+    fn record(
+        &mut self,
+        index: usize,
+        plain: Option<String>,
+        synced: Option<String>,
+    ) {
+        self.completed[index] = true;
+        self.providers[index] = if plain.is_some() || synced.is_some() {
+            let (source, name) = LYRICS_SOURCES[index];
+            Some(ProviderLyrics {
+                source: source.to_string(),
+                name: name.to_string(),
+                plain_lyrics: plain,
+                synced_lyrics: synced,
+            })
+        } else {
+            None
+        };
+    }
+
+    fn has_synced(&self) -> bool {
+        self.providers
+            .iter()
+            .flatten()
+            .any(|provider| provider.synced_lyrics.is_some())
+    }
+
+    pub(crate) fn result(&self) -> LyricsResult {
+        let mut providers: Vec<ProviderLyrics> =
+            self.providers.iter().flatten().cloned().collect();
+
+        let synced_lyrics = providers
+            .iter()
+            .find_map(|provider| provider.synced_lyrics.clone());
+
+        let mut plain_lyrics = providers
+            .iter()
+            .find_map(|provider| provider.plain_lyrics.clone());
+
+        if plain_lyrics.is_none() {
+            if let Some(ref synced) = synced_lyrics {
+                let extracted = extract_plain_from_lrc(synced);
+                if !extracted.is_empty() {
+                    plain_lyrics = Some(extracted);
+                }
+            }
+        }
+
+        providers.sort_by_key(|provider| {
+            let sync_rank = if provider.synced_lyrics.is_some() { 0 } else { 1 };
+            let src_rank = if provider.source == "yandex" { 0 } else { 1 };
+            (sync_rank, src_rank)
+        });
+
+        LyricsResult {
+            plain_lyrics,
+            synced_lyrics,
+            providers,
+        }
+    }
+
+    pub(crate) fn ready_for(&self, preferred: &str) -> bool {
+        let preferred_index = LYRICS_SOURCES
+            .iter()
+            .position(|(source, _)| *source == preferred);
+
+        if let Some(index) = preferred_index {
+            if self.providers[index]
+                .as_ref()
+                .is_some_and(|provider| provider.synced_lyrics.is_some())
+            {
+                return true;
+            }
+
+            if index < 5 && !self.completed[index] {
+                return false;
+            }
+        }
+
+        for index in 0..5 {
+            if !self.completed[index] {
+                return false;
+            }
+
+            if self.providers[index]
+                .as_ref()
+                .is_some_and(|provider| provider.synced_lyrics.is_some())
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
 impl YandexApiClient {
     async fn fetch_yandex_lyrics(&self, track_id: &str) -> (Option<String>, Option<String>) {
         let clean_id = track_id.split(':').next().unwrap_or(track_id).trim();
@@ -262,10 +389,12 @@ impl YandexApiClient {
         let clean_artist = clean_term(artist);
         let clean_title = clean_term(title);
 
-        let queries = vec![
-            format!("{} {}", clean_artist, clean_title),
-            format!("{} {}", artist, title),
-        ];
+        let queries = lyrics_search_queries(
+            &clean_artist,
+            &clean_title,
+            artist,
+            title,
+        );
 
         #[derive(Deserialize)]
         struct LrcItem {
@@ -280,13 +409,15 @@ impl YandexApiClient {
             synced_lyrics: Option<String>,
         }
 
+        let mut best_plain: Option<(f64, String)> = None;
+
         for q in queries {
             let resp = self
                 .client
                 .get("https://lrclib.net/api/search")
                 .header("User-Agent", "wyandexmusic/0.2.0 (desktop)")
                 .query(&[("q", &q)])
-                .timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_millis(6000))
                 .send()
                 .await;
 
@@ -306,15 +437,26 @@ impl YandexApiClient {
                 }
                 let Some(cand_dur) = item.duration else { continue };
                 let diff = (cand_dur - duration_secs).abs();
-                if duration_secs > 0.0 && diff > 5.0 {
+                if duration_secs > 0.0 && diff > 6.0 {
                     continue;
                 }
-                let Some(s) = item.synced_lyrics else { continue };
-                let Some(clean_s) = sanitize_lrc(&s) else { continue };
-                if !is_script_compatible(artist, title, &clean_s) {
-                    continue;
+                if let Some(s) = item.synced_lyrics {
+                    if let Some(clean_s) = sanitize_lrc(&s) {
+                        if is_script_compatible(artist, title, &clean_s) {
+                            candidates.push((diff, clean_s, item.plain_lyrics));
+                            continue;
+                        }
+                    }
                 }
-                candidates.push((diff, clean_s, item.plain_lyrics));
+                if let Some(p) = item.plain_lyrics {
+                    let trimmed = p.trim().to_string();
+                    if trimmed.len() > 20 && is_script_compatible(artist, title, &trimmed) {
+                        let replace = best_plain.as_ref().is_none_or(|(best_diff, _)| diff < *best_diff);
+                        if replace {
+                            best_plain = Some((diff, trimmed));
+                        }
+                    }
+                }
             }
 
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -328,17 +470,21 @@ impl YandexApiClient {
             }
         }
 
-        (None, None)
+        best_plain
+            .map(|(_, plain)| (Some(plain), None))
+            .unwrap_or((None, None))
     }
 
     async fn fetch_netease(&self, artist: &str, title: &str, duration_ms: u64) -> (Option<String>, Option<String>) {
         let clean_title = clean_term(title);
         let clean_artist = clean_term(artist);
 
-        let queries = vec![
-            format!("{} {}", clean_artist, clean_title),
-            format!("{} {}", artist, title),
-        ];
+        let queries = lyrics_search_queries(
+            &clean_artist,
+            &clean_title,
+            artist,
+            title,
+        );
 
         #[derive(Deserialize)]
         struct SearchResp {
@@ -614,7 +760,7 @@ impl YandexApiClient {
         let resp = self
             .client
             .get(parsed)
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_millis(800))
             .send()
             .await
             .ok()?;
@@ -632,114 +778,114 @@ impl YandexApiClient {
         }
     }
 
-    pub async fn get_lyrics(&self, track_id: &str, artist: &str, title: &str, duration_ms: u64) -> Result<LyricsResult, String> {
-        let duration_secs = (duration_ms as f64) / 1000.0;
+    pub async fn get_lyrics(
+        &self,
+        track_id: &str,
+        artist: &str,
+        title: &str,
+        duration_ms: u64,
+    ) -> Result<LyricsResult, String> {
+        self.get_lyrics_with_progress(
+            track_id,
+            artist,
+            title,
+            duration_ms,
+            |_| {},
+        )
+        .await
+    }
 
-        let (
-            (ym_plain, ym_synced),
-            (lrc_plain, lrc_synced),
-            (ne_plain, ne_synced),
-            (kg_plain, kg_synced),
-            (kl_plain, kl_synced),
-            ovh_plain,
-        ) = tokio::join!(
-            self.fetch_yandex_lyrics(track_id),
-            self.fetch_lrclib(artist, title, duration_secs),
-            self.fetch_netease(artist, title, duration_ms),
-            self.fetch_kugou(artist, title, duration_ms),
-            self.fetch_karalyr(artist, title, duration_secs),
-            self.fetch_lyricsovh(artist, title),
+    pub(crate) async fn get_lyrics_with_progress<F>(
+        &self,
+        track_id: &str,
+        artist: &str,
+        title: &str,
+        duration_ms: u64,
+        on_progress: F,
+    ) -> Result<LyricsResult, String>
+    where
+        F: Fn(LyricsProgress) + Send + Sync,
+    {
+        let duration_secs = (duration_ms as f64) / 1000.0;
+        let progress = std::sync::Mutex::new(LyricsProgress::default());
+
+        let publish = |index: usize, value: (Option<String>, Option<String>)| {
+            let snapshot = {
+                let mut state = progress
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                state.record(index, value.0, value.1);
+
+                if state.has_synced() && !state.completed.iter().all(|done| *done) {
+                    Some(state.clone())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(snapshot) = snapshot {
+                on_progress(snapshot);
+            }
+        };
+
+        tokio::join!(
+            async {
+                let value = tokio::time::timeout(
+                    std::time::Duration::from_millis(5000),
+                    self.fetch_yandex_lyrics(track_id),
+                )
+                .await
+                .unwrap_or((None, None));
+                publish(0, value);
+            },
+            async {
+                let value = self.fetch_lrclib(artist, title, duration_secs).await;
+                publish(1, value);
+            },
+            async {
+                let value = tokio::time::timeout(
+                    std::time::Duration::from_millis(3500),
+                    self.fetch_netease(artist, title, duration_ms),
+                )
+                .await
+                .unwrap_or((None, None));
+                publish(2, value);
+            },
+            async {
+                let value = tokio::time::timeout(
+                    std::time::Duration::from_millis(3500),
+                    self.fetch_kugou(artist, title, duration_ms),
+                )
+                .await
+                .unwrap_or((None, None));
+                publish(3, value);
+            },
+            async {
+                let value = tokio::time::timeout(
+                    std::time::Duration::from_millis(2500),
+                    self.fetch_karalyr(artist, title, duration_secs),
+                )
+                .await
+                .unwrap_or((None, None));
+                publish(4, value);
+            },
+            async {
+                let value = tokio::time::timeout(
+                    std::time::Duration::from_millis(2000),
+                    self.fetch_lyricsovh(artist, title),
+                )
+                .await
+                .unwrap_or(None);
+                publish(5, (value, None));
+            },
         );
 
-        let mut providers = Vec::new();
+        let result = progress
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if ym_synced.is_some() || ym_plain.is_some() {
-            providers.push(ProviderLyrics {
-                source: "yandex".to_string(),
-                name: "Яндекс Музыка".to_string(),
-                plain_lyrics: ym_plain.clone(),
-                synced_lyrics: ym_synced.clone(),
-            });
-        }
-
-        if lrc_synced.is_some() || lrc_plain.is_some() {
-            providers.push(ProviderLyrics {
-                source: "lrclib".to_string(),
-                name: "LRCLIB".to_string(),
-                plain_lyrics: lrc_plain.clone(),
-                synced_lyrics: lrc_synced.clone(),
-            });
-        }
-
-        if ne_synced.is_some() || ne_plain.is_some() {
-            providers.push(ProviderLyrics {
-                source: "netease".to_string(),
-                name: "NetEase Cloud".to_string(),
-                plain_lyrics: ne_plain.clone(),
-                synced_lyrics: ne_synced.clone(),
-            });
-        }
-
-        if kg_synced.is_some() || kg_plain.is_some() {
-            providers.push(ProviderLyrics {
-                source: "kugou".to_string(),
-                name: "KuGou Music".to_string(),
-                plain_lyrics: kg_plain.clone(),
-                synced_lyrics: kg_synced.clone(),
-            });
-        }
-
-        if kl_synced.is_some() || kl_plain.is_some() {
-            providers.push(ProviderLyrics {
-                source: "karalyr".to_string(),
-                name: "Karalyr".to_string(),
-                plain_lyrics: kl_plain.clone(),
-                synced_lyrics: kl_synced.clone(),
-            });
-        }
-
-        if let Some(ref ovh_txt) = ovh_plain {
-            providers.push(ProviderLyrics {
-                source: "lyricsovh".to_string(),
-                name: "Lyrics.ovh".to_string(),
-                plain_lyrics: Some(ovh_txt.clone()),
-                synced_lyrics: None,
-            });
-        }
-
-        providers.sort_by_key(|p| {
-            let sync_rank = if p.synced_lyrics.is_some() { 0 } else { 1 };
-            let src_rank = if p.source == "yandex" { 0 } else { 1 };
-            (sync_rank, src_rank)
-        });
-
-        let synced_lyrics = ym_synced
-            .or(lrc_synced)
-            .or(ne_synced)
-            .or(kg_synced)
-            .or(kl_synced);
-
-        let mut plain_lyrics = ym_plain
-            .or(lrc_plain)
-            .or(ne_plain)
-            .or(kg_plain)
-            .or(kl_plain)
-            .or(ovh_plain);
-
-        if plain_lyrics.is_none() {
-            if let Some(ref synced) = synced_lyrics {
-                let extracted = extract_plain_from_lrc(synced);
-                if !extracted.is_empty() {
-                    plain_lyrics = Some(extracted);
-                }
-            }
-        }
-
-        Ok(LyricsResult {
-            plain_lyrics,
-            synced_lyrics,
-            providers,
-        })
+        Ok(result.result())
     }
 }
 
@@ -789,5 +935,211 @@ mod tests {
     fn script_check_rejects_unexpected_kanji() {
         assert!(!is_script_compatible("Сати Акура", "Трек", "[00:01.00]日本語の歌詞テスト\n[00:02.00]漢字ばかり"));
         assert!(is_script_compatible("Сати Акура", "Трек", "[00:01.00]Обычный русский текст\n[00:02.00]Вторая строка"));
+    }
+}
+
+#[cfg(test)]
+mod progressive_lyrics_tests {
+    use super::*;
+
+    fn synced(value: &str) -> Option<String> {
+        Some(format!("[00:01.00]{}\n[00:02.00]next", value))
+    }
+
+    fn plain(value: &str) -> Option<String> {
+        Some(value.to_string())
+    }
+
+    #[test]
+    fn identical_queries_are_not_repeated() {
+        assert_eq!(
+            lyrics_search_queries("Artist", "Song", "Artist", "Song"),
+            vec!["Artist Song"]
+        );
+    }
+
+    #[test]
+    fn different_queries_remain_available() {
+        assert_eq!(
+            lyrics_search_queries("Artist", "Song", "Artist", "Song (Live)"),
+            vec!["Artist Song", "Artist Song (Live)"]
+        );
+    }
+
+    #[test]
+    fn empty_progress_is_not_ready() {
+        let state = LyricsProgress::default();
+        assert!(!state.has_synced());
+        assert!(!state.ready_for("lrclib"));
+        assert!(state.result().providers.is_empty());
+    }
+
+    #[test]
+    fn preferred_lrclib_can_be_used_immediately() {
+        let mut state = LyricsProgress::default();
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+        assert!(state.ready_for("lrclib"));
+        assert_eq!(state.result().providers.len(), 1);
+        assert_eq!(state.result().providers[0].source, "lrclib");
+    }
+
+    #[test]
+    fn preferred_yandex_can_be_used_immediately() {
+        let mut state = LyricsProgress::default();
+        state.record(0, plain("Yandex"), synced("Yandex"));
+        assert!(state.ready_for("yandex"));
+    }
+
+    #[test]
+    fn pending_preferred_provider_is_respected() {
+        let mut state = LyricsProgress::default();
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+        assert!(!state.ready_for("yandex"));
+        state.record(0, None, None);
+        assert!(state.ready_for("yandex"));
+    }
+
+    #[test]
+    fn pending_lower_priority_sources_do_not_block_lrclib() {
+        let mut state = LyricsProgress::default();
+        state.record(0, None, None);
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+        assert!(state.ready_for("yandex"));
+        assert!(state.ready_for("lrclib"));
+        assert!(!state.completed[5]);
+    }
+
+    #[test]
+    fn preferred_netease_is_respected() {
+        let mut state = LyricsProgress::default();
+        state.record(0, None, None);
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+        assert!(!state.ready_for("netease"));
+        state.record(2, plain("NetEase"), synced("NetEase"));
+        assert!(state.ready_for("netease"));
+    }
+
+    #[test]
+    fn plain_only_source_does_not_block_karaoke() {
+        let mut state = LyricsProgress::default();
+        state.record(0, None, None);
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+        assert!(state.ready_for("lyricsovh"));
+    }
+
+    #[test]
+    fn plain_result_does_not_override_future_karaoke() {
+        let mut state = LyricsProgress::default();
+        state.record(5, plain("OVH"), None);
+        assert!(!state.ready_for("lyricsovh"));
+        assert!(!state.has_synced());
+    }
+
+    #[test]
+    fn fallback_waits_for_higher_priority_sources() {
+        let mut state = LyricsProgress::default();
+        state.record(0, None, None);
+        state.record(2, plain("NetEase"), synced("NetEase"));
+        assert!(!state.ready_for("yandex"));
+        state.record(1, None, None);
+        assert!(state.ready_for("yandex"));
+    }
+
+    #[test]
+    fn provider_order_is_independent_of_arrival_order() {
+        let mut state = LyricsProgress::default();
+        state.record(5, plain("OVH"), None);
+        state.record(3, plain("KuGou"), synced("KuGou"));
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+        state.record(0, plain("Yandex"), synced("Yandex"));
+
+        let result = state.result();
+        let names: Vec<_> = result.providers
+            .iter()
+            .map(|provider| provider.source.as_str())
+            .collect();
+
+        assert_eq!(
+            names,
+            vec!["yandex", "lrclib", "kugou", "lyricsovh"]
+        );
+        assert_eq!(result.synced_lyrics, synced("Yandex"));
+        assert_eq!(result.plain_lyrics, plain("Yandex"));
+    }
+
+    #[test]
+    fn synchronized_results_sort_before_plain_yandex() {
+        let mut state = LyricsProgress::default();
+        state.record(0, plain("Yandex"), None);
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+
+        let result = state.result();
+
+        assert_eq!(result.providers[0].source, "lrclib");
+        assert_eq!(result.providers[1].source, "yandex");
+        assert_eq!(result.synced_lyrics, synced("LRCLIB"));
+        assert_eq!(result.plain_lyrics, plain("Yandex"));
+        assert!(state.ready_for("yandex"));
+    }
+
+    #[test]
+    fn plain_lyrics_can_be_extracted_from_timestamps() {
+        let mut state = LyricsProgress::default();
+        state.record(4, None, synced("First"));
+
+        assert_eq!(
+            state.result().plain_lyrics,
+            Some("First\nnext".to_string())
+        );
+    }
+
+    #[test]
+    fn all_six_sources_remain_available() {
+        let mut state = LyricsProgress::default();
+
+        for index in 0..5 {
+            state.record(index, plain("Text"), synced("Text"));
+        }
+
+        state.record(5, plain("OVH"), None);
+
+        let result = state.result();
+        assert_eq!(result.providers.len(), 6);
+
+        for (source, _) in LYRICS_SOURCES {
+            assert!(result.providers.iter().any(|provider| {
+                provider.source == source
+            }));
+        }
+    }
+
+    #[test]
+    fn late_results_do_not_mutate_early_snapshot() {
+        let mut state = LyricsProgress::default();
+        state.record(1, plain("LRCLIB"), synced("LRCLIB"));
+
+        let early = state.clone();
+
+        state.record(5, plain("OVH"), None);
+        state.record(2, plain("NetEase"), synced("NetEase"));
+
+        assert_eq!(early.result().providers.len(), 1);
+        assert_eq!(state.result().providers.len(), 3);
+    }
+
+    #[test]
+    fn all_empty_providers_return_empty_result() {
+        let mut state = LyricsProgress::default();
+
+        for index in 0..6 {
+            state.record(index, None, None);
+        }
+
+        let result = state.result();
+
+        assert!(result.providers.is_empty());
+        assert!(result.plain_lyrics.is_none());
+        assert!(result.synced_lyrics.is_none());
+        assert!(!state.ready_for("yandex"));
     }
 }

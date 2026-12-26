@@ -7,6 +7,7 @@ export interface TrackActionsContextValue {
   startTrackWave: (track: Track) => void;
   openTrackMenu: (track: Track, x: number, y: number) => void;
   openQueue: () => void;
+  openArtist: (artistId: number) => void;
 }
 
 const noop = () => {};
@@ -17,6 +18,7 @@ const TrackActionsContext = createContext<TrackActionsContextValue>({
   startTrackWave: noop,
   openTrackMenu: noop,
   openQueue: noop,
+  openArtist: noop,
 });
 
 export const TrackActionsProvider = TrackActionsContext.Provider;

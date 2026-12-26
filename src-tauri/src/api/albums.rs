@@ -104,9 +104,10 @@ impl YandexApiClient {
         })
     }
 
-    pub async fn search_albums(&self, query: &str) -> Result<Vec<SearchAlbumItem>, String> {
+    pub async fn search_albums(&self, query: &str, page: Option<u32>) -> Result<Vec<SearchAlbumItem>, String> {
+        let page_str = page.unwrap_or(0).to_string();
         let resp = self
-            .get_query("/search", &[("text", query), ("type", "album"), ("page", "0")])
+            .get_query("/search", &[("text", query), ("type", "album"), ("page", page_str.as_str())])
             .await?;
 
         let json: serde_json::Value = resp

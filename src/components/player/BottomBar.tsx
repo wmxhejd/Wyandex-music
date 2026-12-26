@@ -1,25 +1,30 @@
+import ArtistLinks from "../ArtistLinks";
+import type { Artist } from "../../types";
+import type { PlaybackClock } from "../../utils/playbackTime";
+import { useSyncExternalStore } from "react";
 import { Heart, Maximize2, FileText, Mic2, ListMusic } from "lucide-react";
 import PlaybackControls from "./PlaybackControls";
-import ProgressBar from "./ProgressBar";
 import VolumeSlider from "./VolumeSlider";
+import { formatTime } from "../../utils/formatTime";
 
 interface BottomBarProps {
   title: string;
   artistNames: string;
+  artists: Artist[];
   coverUrl?: string;
   trackIsLiked: boolean;
   isPlaying: boolean;
   loading: boolean;
   repeat: boolean;
   shuffle: boolean;
-  currentTime: number;
+  playbackClock: PlaybackClock;
   duration: number;
   volume: number;
   hasPlain: boolean;
   hasSynced: boolean;
   isDraggingRef: React.MutableRefObject<boolean>;
   onExpand: () => void;
-  onArtistClick?: () => void;
+  onArtistClick?: (artistId: number) => void;
   onLikeClick: (e: React.MouseEvent) => void;
   onShuffleToggle: () => void;
   onPrev: () => void;
@@ -34,16 +39,54 @@ interface BottomBarProps {
   onTrackContextMenu?: (e: React.MouseEvent) => void;
 }
 
+function DockScrubBar({
+  playbackClock,
+  duration,
+  onSeek,
+}: {
+  playbackClock: PlaybackClock;
+  duration: number;
+  onSeek: (e: React.ChangeEvent<HTMLInputElement>) => void;
+}) {
+  const currentTime = useSyncExternalStore(playbackClock.subscribe, playbackClock.getSnapshot);
+  const pct = duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
+
+  return (
+    <div className="relative w-full h-[3px] hover:h-[5px] transition-all duration-150 bg-white/[0.16] cursor-pointer">
+      <div className="absolute inset-y-0 left-0 bg-[#ffcc00] pointer-events-none" style={{ width: `${pct}%` }} />
+      <input
+        type="range"
+        min="0"
+        max={duration || 0}
+        step="0.1"
+        value={currentTime}
+        onChange={onSeek}
+        className="absolute -top-2 -bottom-2 left-0 right-0 w-full opacity-0 cursor-pointer"
+      />
+    </div>
+  );
+}
+
+function DockTimeLabel({ playbackClock, duration }: { playbackClock: PlaybackClock; duration: number }) {
+  const currentTime = useSyncExternalStore(playbackClock.subscribe, playbackClock.getSnapshot);
+  return (
+    <span className="hidden md:inline text-[12px] font-mono font-medium text-white/78 shrink-0">
+      {formatTime(currentTime)} / {formatTime(duration)}
+    </span>
+  );
+}
+
 export default function BottomBar({
   title,
   artistNames,
+  artists,
   coverUrl,
   trackIsLiked,
   isPlaying,
   loading,
   repeat,
   shuffle,
-  currentTime,
+  playbackClock,
   duration,
   volume,
   hasPlain,
@@ -64,119 +107,93 @@ export default function BottomBar({
   onOpenQueue,
   onTrackContextMenu,
 }: BottomBarProps) {
+
   return (
-    <div className="bg-white/[0.02] hover:bg-white/[0.04] backdrop-blur-md border-t border-white/[0.05] transition-colors select-none">
-    <div className="px-3 sm:px-6 py-2.5 sm:py-3">
-    <div className="flex items-center justify-between space-x-2 sm:space-x-4">
-    <div onContextMenu={onTrackContextMenu} className="flex items-center space-x-2.5 sm:space-x-3 flex-1 min-w-0 max-w-[30%]">
-    <div
-    onClick={onExpand}
-    className="relative group cursor-pointer shrink-0"
-    >
-    {coverUrl ? (
-      <img
-      src={coverUrl}
-      alt={title}
-      className="w-10 h-10 sm:w-13 sm:h-13 aspect-square rounded-xl object-cover transition-transform group-hover:scale-105 shadow-md shrink-0"
-      />
-    ) : (
-      <div className="w-10 h-10 sm:w-13 sm:h-13 aspect-square bg-gradient-to-br from-primary to-cyber-purple rounded-xl shadow-md shrink-0" />
-    )}
-    <div className="absolute inset-0 bg-black/40 rounded-xl opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-    <Maximize2 className="w-4 h-4 text-white aspect-square shrink-0" />
-    </div>
-    </div>
+    <div className="fixed bottom-0 left-0 right-0 z-40 nx-dock select-none">
+      <DockScrubBar playbackClock={playbackClock} duration={duration} onSeek={onSeek} />
+      <div className="h-[64px] px-3 sm:px-5 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 sm:gap-4">
+        <div onContextMenu={onTrackContextMenu} className="flex items-center gap-2.5 min-w-0">
+          <div onClick={onExpand} className="relative group cursor-pointer shrink-0">
+            {coverUrl ? (
+              <img src={coverUrl} alt={title} className="w-10 h-10 aspect-square rounded-lg object-cover shrink-0" />
+            ) : (
+              <div className="w-10 h-10 aspect-square bg-white/[0.06] rounded-lg shrink-0" />
+            )}
+            <div className="absolute inset-0 bg-black/50 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+              <Maximize2 className="w-3.5 h-3.5 text-white aspect-square shrink-0" />
+            </div>
+          </div>
 
-    <div className="min-w-0 flex-1">
-    <h3
-    onClick={onExpand}
-    className="text-white font-semibold text-xs sm:text-sm leading-normal py-0.5 truncate cursor-pointer hover:text-primary transition"
-    >
-    {title}
-    </h3>
-    <p
-    onClick={onArtistClick}
-    className="text-[10px] sm:text-xs text-white/50 hover:text-white cursor-pointer transition leading-normal truncate"
-    >
-    {artistNames}
-    </p>
-    </div>
+          <div className="min-w-0 flex-1">
+            <h3 onClick={onExpand} className="text-white/95 font-medium text-[12.5px] sm:text-[13px] leading-tight truncate cursor-pointer hover:text-[#ffcc00] transition">
+              {title}
+            </h3>
+            <p className="text-[11.5px] text-white/64 leading-tight truncate mt-0.5">
+              <ArtistLinks artists={artists} fallback={artistNames} onArtistClick={onArtistClick} />
+            </p>
+          </div>
 
-    <button
-    onClick={onLikeClick}
-    className="text-white/40 hover:text-red-400 transition shrink-0 p-1"
-    >
-    <Heart
-    className={`w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0 ${trackIsLiked ? "fill-red-500 text-red-500" : ""}`}
-    />
-    </button>
-    </div>
+          <button
+            onClick={onLikeClick}
+            className={`hidden sm:inline-flex nx-btn-icon p-1.5 rounded-lg shrink-0 cursor-pointer ${
+              trackIsLiked ? "text-rose-400" : "text-white/65 hover:text-white"
+            }`}
+          >
+            <Heart className={`w-4 h-4 aspect-square shrink-0 ${trackIsLiked ? "fill-rose-400 text-rose-400" : ""}`} />
+          </button>
+        </div>
 
-    <div className="flex flex-col items-center space-y-1 flex-1 min-w-0">
-    <PlaybackControls
-    isPlaying={isPlaying}
-    loading={loading}
-    repeat={repeat}
-    shuffle={shuffle}
-    onPlayPause={onPlayPause}
-    onNext={onNext}
-    onPrev={onPrev}
-    onRepeatToggle={onRepeatToggle}
-    onShuffleToggle={onShuffleToggle}
-    />
+        <div className="flex items-center justify-center shrink-0">
+          <PlaybackControls
+            isPlaying={isPlaying}
+            loading={loading}
+            repeat={repeat}
+            shuffle={shuffle}
+            onPlayPause={onPlayPause}
+            onNext={onNext}
+            onPrev={onPrev}
+            onRepeatToggle={onRepeatToggle}
+            onShuffleToggle={onShuffleToggle}
+          />
+        </div>
 
-    <ProgressBar
-    currentTime={currentTime}
-    duration={duration}
-    onSeek={onSeek}
-    maxWidth="max-w-xl"
-    />
-    </div>
+        <div className="flex items-center gap-1 sm:gap-2 justify-end min-w-0">
+          <DockTimeLabel playbackClock={playbackClock} duration={duration} />
 
-    <div className="flex items-center space-x-1.5 sm:space-x-2.5 shrink-0 justify-end min-w-0">
-    <button
-    disabled={!hasPlain}
-    onClick={onOpenPlainLyrics}
-    className={`p-1.5 transition shrink-0 ${
-      hasPlain
-      ? "text-white/60 hover:text-white"
-      : "text-white/20 cursor-not-allowed"
-    }`}
-    >
-    <FileText className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
-    </button>
+          <button
+            disabled={!hasPlain}
+            onClick={onOpenPlainLyrics}
+            data-tip="Текст" className={`hidden sm:inline-flex nx-bare-btn shrink-0 ${
+              hasPlain ? "text-white/72 hover:text-white cursor-pointer" : "text-white/26 cursor-not-allowed"
+            }`}
+          >
+            <FileText className="w-4 h-4 aspect-square shrink-0" />
+          </button>
 
-    <button
-    disabled={!hasSynced}
-    onClick={onOpenKaraokeLyrics}
-    className={`p-1.5 transition shrink-0 ${
-      hasSynced
-      ? "text-white/60 hover:text-white"
-      : "text-white/20 cursor-not-allowed"
-    }`}
-    >
-    <Mic2 className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
-    </button>
+          <button
+            disabled={!hasSynced}
+            onClick={onOpenKaraokeLyrics}
+            data-tip="Караоке" className={`hidden sm:inline-flex nx-bare-btn shrink-0 ${
+              hasSynced ? "text-white/72 hover:text-white cursor-pointer" : "text-white/26 cursor-not-allowed"
+            }`}
+          >
+            <Mic2 className="w-4 h-4 aspect-square shrink-0" />
+          </button>
 
-    {onOpenQueue && (
-      <button
-      onClick={onOpenQueue}
-      className="p-1.5 text-white/60 hover:text-white transition shrink-0 cursor-pointer"
-      >
-      <ListMusic className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
-      </button>
-    )}
+          {onOpenQueue && (
+            <button
+              onClick={onOpenQueue}
+              data-tip="Очередь" className="nx-bare-btn text-white/72 hover:text-white shrink-0"
+            >
+              <ListMusic className="w-4 h-4 aspect-square shrink-0" />
+            </button>
+          )}
 
-    <div className="flex items-center shrink-0 pl-0.5">
-    <VolumeSlider
-    volume={volume}
-    onVolumeChange={onVolumeChange}
-    isDraggingRef={isDraggingRef}
-    />
-    </div>
-    </div>
-    </div>
-    </div>
+          <div className="hidden lg:flex items-center shrink-0 pl-1">
+            <VolumeSlider volume={volume} onVolumeChange={onVolumeChange} isDraggingRef={isDraggingRef} />
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

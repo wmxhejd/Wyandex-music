@@ -1,72 +1,296 @@
-import { useState, useEffect, useRef } from "react";
+import {
+  useState, useEffect, useLayoutEffect, useRef,
+  useImperativeHandle, useCallback, type Ref, type RefObject,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ListMusic, ArrowLeft } from "lucide-react";
 import TrackList from "./TrackList";
 import { Playlist, Track } from "../types";
 import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
+export interface PlaylistsNavigationState {
+  playlistKind: number | null;
+  visiblePlaylists: number;
+  visibleTrackCount: number;
+  gridScrollTop: number;
+  scrollTop: number;
+}
+
+export interface PlaylistsNavigationHandle {
+  capture: () => PlaylistsNavigationState;
+}
+
+export interface PlaylistCacheEntry {
+  kind: number;
+  fetchedAt: number;
+  tracks: Track[];
+}
+
+const PLAYLIST_CACHE_TTL_MS = 60_000;
+const PLAYLIST_CACHE_TRACK_LIMIT = 300;
+const PLAYLIST_TRACKS_CACHE_MAX = 12;
+
+let playlistsListCache: { playlists: Playlist[]; fetchedAt: number } | null = null;
+const playlistTracksCache = new Map<number, PlaylistCacheEntry>();
+let playlistsCacheGeneration = 0;
+let playlistsListInflight: Promise<void> | null = null;
+
+export function clearPlaylistsCache(): void {
+  playlistsCacheGeneration += 1;
+  playlistsListCache = null;
+  playlistsListInflight = null;
+  playlistTracksCache.clear();
+}
+
+export function preloadPlaylistsCache(): Promise<void> {
+  if (isPlaylistsListFresh()) return Promise.resolve();
+  if (playlistsListInflight) return playlistsListInflight;
+  const generation = playlistsCacheGeneration;
+  const req = invoke<Playlist[]>("get_playlists")
+    .then((data) => {
+      if (generation !== playlistsCacheGeneration || !Array.isArray(data)) return;
+      playlistsListCache = { playlists: data, fetchedAt: Date.now() };
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (playlistsListInflight === req) playlistsListInflight = null;
+    });
+  playlistsListInflight = req;
+  return req;
+}
+
+function isPlaylistsListFresh(): boolean {
+  if (!playlistsListCache) return false;
+  const age = Date.now() - playlistsListCache.fetchedAt;
+  return age >= 0 && age < PLAYLIST_CACHE_TTL_MS;
+}
+
+function setPlaylistTracksCache(kind: number, tracks: Track[]): void {
+  if (tracks.length > PLAYLIST_CACHE_TRACK_LIMIT) {
+    playlistTracksCache.delete(kind);
+    return;
+  }
+  if (playlistTracksCache.has(kind)) {
+    playlistTracksCache.delete(kind);
+  } else if (playlistTracksCache.size >= PLAYLIST_TRACKS_CACHE_MAX) {
+    const oldest = playlistTracksCache.keys().next().value;
+    if (oldest !== undefined) playlistTracksCache.delete(oldest);
+  }
+  playlistTracksCache.set(kind, { kind, fetchedAt: Date.now(), tracks });
+}
+
+function readPlaylistCache(entry: PlaylistCacheEntry | null, kind: number) {
+  if (!entry || entry.kind !== kind) return null;
+  const age = Date.now() - entry.fetchedAt;
+  if (age < 0 || age >= PLAYLIST_CACHE_TTL_MS) return null;
+  if (entry.tracks.length > PLAYLIST_CACHE_TRACK_LIMIT) return null;
+  return entry.tracks;
+}
+
 interface PlaylistsViewProps {
+  navigationRef: Ref<PlaylistsNavigationHandle>;
+  initialNavigation?: PlaylistsNavigationState;
+  scrollContainerRef: RefObject<HTMLElement | null>;
+  playlistCacheRef: RefObject<PlaylistCacheEntry | null>;
   onPlayTrack: (track: Track, tracks?: Track[], sourceTitle?: string, playlistKind?: number) => void;
 }
 
-export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
-  const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(null);
-  const [playlistTracks, setPlaylistTracks] = useState<Track[]>([]);
-  const [loadingTracks, setLoadingTracks] = useState(false);
+export default function PlaylistsView({
+  onPlayTrack, navigationRef, initialNavigation,
+  scrollContainerRef, playlistCacheRef,
+}: PlaylistsViewProps) {
+  const [initial] = useState(() => initialNavigation);
+  const [playlists, setPlaylists] = useState<Playlist[]>(() => playlistsListCache?.playlists ?? []);
+  const [loading, setLoading] = useState(() => !playlistsListCache);
+  const [selectedKind, setSelectedKind] = useState<number | null>(
+    () => initial?.playlistKind ?? null
+  );
+  const selectedPlaylist = selectedKind === null
+    ? null
+    : playlists.find((p) => p.kind === selectedKind) ?? null;
+  const [playlistTracks, setPlaylistTracks] = useState<Track[]>(() =>
+    initial?.playlistKind != null
+      ? (playlistTracksCache.get(initial.playlistKind)?.tracks ?? [])
+      : []
+  );
+  const [loadingTracks, setLoadingTracks] = useState(
+    () => initial?.playlistKind != null && !playlistTracksCache.has(initial.playlistKind)
+  );
   const [error, setError] = useState("");
-  const [visiblePlaylists, setVisiblePlaylists] = useState(24);
+  const [visiblePlaylists, setVisiblePlaylists] = useState(
+    () => Math.max(24, initial?.visiblePlaylists ?? 24)
+  );
   const gridSentinelRef = useRef<HTMLDivElement | null>(null);
+  const gridScrollRef = useRef(initial?.gridScrollTop ?? 0);
+  const pendingScrollRef = useRef<number | null>(initial?.scrollTop ?? 0);
+  const visibleTrackCountRef = useRef(initial?.visibleTrackCount ?? 25);
+  const activeKindRef = useRef<number | null>(selectedKind);
+
+  const handleVisibleTrackCount = useCallback((count: number) => {
+    visibleTrackCountRef.current = count;
+  }, []);
+
+  useImperativeHandle(navigationRef, () => ({
+    capture: () => {
+      const scrollTop = Math.max(
+        0, pendingScrollRef.current ?? scrollContainerRef.current?.scrollTop ?? 0
+      );
+      return {
+        playlistKind: selectedKind,
+        visiblePlaylists,
+        visibleTrackCount: visibleTrackCountRef.current,
+        gridScrollTop: selectedKind === null ? scrollTop : gridScrollRef.current,
+        scrollTop,
+      };
+    },
+  }), [selectedKind, visiblePlaylists, scrollContainerRef]);
+
+  useLayoutEffect(() => {
+    activeKindRef.current = selectedKind;
+    return () => {
+      activeKindRef.current = null;
+    };
+  }, [selectedKind]);
 
   useEffect(() => {
-    loadPlaylists();
-  }, []);
+    if (isPlaylistsListFresh() && playlistsListCache) {
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const generation = playlistsCacheGeneration;
+    if (!playlistsListCache) {
+      setLoading(true);
+    }
+    queueMicrotask(async () => {
+      if (cancelled) return;
+      try {
+        const data = await invoke<Playlist[]>("get_playlists");
+        if (cancelled || generation !== playlistsCacheGeneration) return;
+        if (!Array.isArray(data)) throw new Error("Некорректный список плейлистов");
+        playlistsListCache = { playlists: data, fetchedAt: Date.now() };
+        setPlaylists(data);
+        if (initial?.playlistKind != null &&
+            !data.some((p) => p.kind === initial.playlistKind)) {
+          pendingScrollRef.current = gridScrollRef.current;
+          visibleTrackCountRef.current = 25;
+          setSelectedKind(null);
+          setLoadingTracks(false);
+        }
+      } catch (err) {
+        if (cancelled || generation !== playlistsCacheGeneration) return;
+        if (!playlistsListCache) {
+          setError(String(err));
+          setSelectedKind(null);
+          setLoadingTracks(false);
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initial]);
+
+  useEffect(() => {
+    if (loading || !selectedPlaylist) return;
+    const kind = selectedPlaylist.kind;
+    let cancelled = false;
+    const generation = playlistsCacheGeneration;
+    const stale = () => cancelled || activeKindRef.current !== kind || generation !== playlistsCacheGeneration;
+    queueMicrotask(async () => {
+      if (stale()) return;
+      const mapEntry = playlistTracksCache.get(kind) ?? null;
+      const fallbackEntry = playlistCacheRef.current?.kind === kind ? playlistCacheRef.current : null;
+      const cachedEntry = mapEntry ?? fallbackEntry;
+      if (cachedEntry) {
+        setPlaylistTracks(cachedEntry.tracks);
+        setLoadingTracks(false);
+        const fresh = readPlaylistCache(cachedEntry, kind);
+        if (fresh && fresh.length === selectedPlaylist.trackCount) {
+          return;
+        }
+      }
+      try {
+        const tracks = await invoke<Track[]>("get_playlist_tracks", { kind });
+        if (stale()) return;
+        if (!Array.isArray(tracks)) throw new Error("Некорректный список треков");
+        setPlaylistTracks(tracks);
+        setPlaylistTracksCache(kind, tracks);
+        playlistCacheRef.current = tracks.length <= PLAYLIST_CACHE_TRACK_LIMIT
+          ? { kind, fetchedAt: Date.now(), tracks }
+          : null;
+      } catch (err) {
+        if (stale()) return;
+        if (!cachedEntry) {
+          setError(String(err));
+          setPlaylistTracks([]);
+        }
+      } finally {
+        if (!stale()) setLoadingTracks(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, selectedPlaylist, playlistCacheRef]);
+
+  useLayoutEffect(() => {
+    const target = pendingScrollRef.current;
+    const container = scrollContainerRef.current;
+    if (target === null || !container || loading || loadingTracks) return;
+    pendingScrollRef.current = null;
+    container.scrollTo({
+      top: Math.min(Math.max(0, target), Math.max(0, container.scrollHeight - container.clientHeight)),
+      behavior: "instant",
+    });
+  }, [loading, loadingTracks, selectedKind, playlistTracks, playlists, scrollContainerRef]);
 
   useEffect(() => {
     const node = gridSentinelRef.current;
-    if (!node) return;
+    if (!node || selectedKind !== null || loading) return;
+    let cancelled = false;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
+        if (!cancelled && entries.some((e) => e.isIntersecting)) {
           setVisiblePlaylists((c) => Math.min(playlists.length, c + 24));
         }
       },
       { rootMargin: "320px 0px" }
     );
     observer.observe(node);
-    return () => observer.disconnect();
-  }, [playlists.length, visiblePlaylists, selectedPlaylist]);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+  }, [playlists.length, visiblePlaylists, selectedKind, loading]);
 
-  const loadPlaylists = async () => {
-    try {
-      setError("");
-      const data = await invoke<Playlist[]>("get_playlists");
-      setPlaylists(data);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loadPlaylistTracks = async (playlist: Playlist) => {
-    try {
-      setLoadingTracks(true);
-      setError("");
-      setSelectedPlaylist(playlist);
-      const tracks = await invoke<Track[]>("get_playlist_tracks", { kind: playlist.kind });
-      setPlaylistTracks(tracks);
-    } catch (err) {
-      setError(String(err));
-      setPlaylistTracks([]);
-    } finally {
+  const loadPlaylistTracks = (playlist: Playlist) => {
+    gridScrollRef.current = Math.max(0, scrollContainerRef.current?.scrollTop ?? 0);
+    pendingScrollRef.current = 0;
+    visibleTrackCountRef.current = 25;
+    setError("");
+    const cached =
+      playlistTracksCache.get(playlist.kind) ??
+      (playlistCacheRef.current?.kind === playlist.kind ? playlistCacheRef.current : null);
+    if (cached) {
+      setPlaylistTracks(cached.tracks);
       setLoadingTracks(false);
+    } else {
+      setPlaylistTracks([]);
+      setLoadingTracks(true);
     }
+    setSelectedKind(playlist.kind);
   };
 
   const handleBackToPlaylists = () => {
-    setSelectedPlaylist(null);
+    activeKindRef.current = null;
+    pendingScrollRef.current = gridScrollRef.current;
+    visibleTrackCountRef.current = 25;
+    setError("");
+    setLoadingTracks(false);
+    setSelectedKind(null);
     setPlaylistTracks([]);
   };
 
@@ -110,7 +334,7 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
       <span className="text-xs sm:text-sm font-medium">Назад к плейлистам</span>
       </button>
 
-      <div>
+      <div className="nx-hero">
       <h1 className="text-2xl sm:text-4xl font-black text-white tracking-tight">{selectedPlaylist.title}</h1>
       <p className="text-xs sm:text-sm text-white/40 mt-0.5 sm:mt-1">
       {playlistTracks.length} треков
@@ -120,6 +344,8 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
 
       <TrackList
       tracks={playlistTracks}
+      initialVisibleCount={visibleTrackCountRef.current}
+      onVisibleCountChange={handleVisibleTrackCount}
       onPlayTrack={(track, tracks) => onPlayTrack(track, tracks, selectedPlaylist.title, selectedPlaylist.kind)}
       />
       </div>
@@ -134,7 +360,7 @@ export default function PlaylistsView({ onPlayTrack }: PlaylistsViewProps) {
     {error && <p className="text-xs sm:text-sm text-red-400 mt-2 break-words">{error}</p>}
     </div>
 
-    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4.5">
+    <div className="nx-grid grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4.5">
     {playlists.slice(0, visiblePlaylists).map((playlist) => {
       const coverUrl = getCoverUrl(playlist);
 

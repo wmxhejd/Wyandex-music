@@ -21,7 +21,7 @@ export interface SavedPlaybackState {
 }
 
 const STORAGE_KEY = "wyandexmusic_last_playback";
-const MAX_SAVED_QUEUE = 50;
+const MAX_SAVED_QUEUE = 500;
 const POSITION_KEY = "wyandexmusic_playback_position";
 
 let lastSnapshot: SavedPlaybackState | null = null;
@@ -138,7 +138,7 @@ export function writeSavedPlayback(state: SavedPlaybackState): void {
     if (slicedQueue.length > MAX_SAVED_QUEUE) {
       const start = Math.max(
         0,
-        Math.min(state.queueIndex - 10, slicedQueue.length - MAX_SAVED_QUEUE)
+        Math.min(state.queueIndex - 50, slicedQueue.length - MAX_SAVED_QUEUE)
       );
       slicedQueue = slicedQueue.slice(start, start + MAX_SAVED_QUEUE);
       adjustedIndex = Math.max(0, Math.min(slicedQueue.length - 1, state.queueIndex - start));

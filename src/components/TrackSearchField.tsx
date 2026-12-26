@@ -20,31 +20,27 @@ export default function TrackSearchField({
 
   return (
     <div className="space-y-1.5">
-    <div className="relative border-b border-white/10 focus-within:border-[#ffcc00] transition-colors pb-2">
-    <Search className="absolute left-0 top-1/2 -translate-y-1/2 text-white/40 w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
-    <input
-    type="text"
-    value={value}
-    onChange={(e) => onChange(e.target.value)}
-    placeholder={placeholder}
-    className="w-full bg-transparent pl-6 sm:pl-8 pr-8 py-1 text-sm sm:text-base font-semibold text-white placeholder:text-white/25 focus:outline-none"
-    />
-    {isFiltering && (
-      <button
-      onClick={() => onChange("")}
-      className="absolute right-0 top-1/2 -translate-y-1/2 text-white/40 hover:text-white transition"
-      >
-      <X className="w-4 h-4 sm:w-5 sm:h-5 aspect-square shrink-0" />
-      </button>
-    )}
-    </div>
-
-    {showCounter && (
-      <p className="text-[11px] sm:text-xs text-white/35">
-      Найдено {resultCount}
-      {resultCount !== totalCount ? ` из ${totalCount}` : ""}
-      </p>
-    )}
+      <div className="flex items-center gap-2.5 border-b border-white/[0.12] focus-within:border-white/55 pb-2 transition-colors">
+        <Search className="text-white/35 w-4 h-4 aspect-square shrink-0" />
+        <input
+          type="text"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          className="flex-1 min-w-0 bg-transparent text-sm font-medium text-white placeholder:text-white/28 focus:outline-none"
+        />
+        {isFiltering && (
+          <button onClick={() => onChange("")} className="nx-bare-btn !p-0.5 text-white/38 hover:text-white">
+            <X className="w-4 h-4 aspect-square shrink-0" />
+          </button>
+        )}
+      </div>
+      {showCounter && (
+        <p className="text-[11px] text-white/34">
+          {resultCount}
+          {resultCount !== totalCount ? ` / ${totalCount}` : ""}
+        </p>
+      )}
     </div>
   );
 }

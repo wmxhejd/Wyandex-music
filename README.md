@@ -10,7 +10,7 @@
 > [!NOTE]
 > **На данный момент поддерживаются только ОС на базе ядра Linux**
 
-<img width="610" height="387" alt="image" src="https://github.com/user-attachments/assets/cde780f9-9eee-4496-8c0b-a5b50413e6a5" />
+<img width="2208" height="1369" alt="изображение" src="https://github.com/user-attachments/assets/7a19f144-0301-4315-8ac2-4dcfcf9d2d02" />
 
 ## Установка:
 ### 1 способ:
@@ -24,7 +24,7 @@ cd Wyandex-music
 
 ---
 
-<img width="610" height="387" alt="image" src="https://github.com/user-attachments/assets/708ca76d-fb56-470a-aac0-3f63854e6463" />
+<img width="2201" height="1358" alt="изображение" src="https://github.com/user-attachments/assets/ecc94516-5a06-425b-a578-fd53a612c86c" />
 
 ---
 

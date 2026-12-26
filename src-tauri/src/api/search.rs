@@ -86,14 +86,15 @@ fn parse_search_tracks(json: &serde_json::Value) -> Vec<Track> {
 }
 
 impl YandexApiClient {
-    pub async fn search_tracks(&self, query: &str, search_type: Option<&str>) -> Result<Vec<Track>, String> {
+    pub async fn search_tracks(&self, query: &str, search_type: Option<&str>, page: Option<u32>) -> Result<Vec<Track>, String> {
         let search_type = search_type.unwrap_or("all");
+        let page = page.unwrap_or(0);
 
-        let tracks = self.search_tracks_once(query, search_type).await?;
+        let tracks = self.search_tracks_once(query, search_type, page).await?;
 
-        if tracks.is_empty() {
+        if page == 0 && tracks.is_empty() {
             for variant in crate::translit::query_variants(query) {
-                let fallback = self.search_tracks_once(&variant, search_type).await?;
+                let fallback = self.search_tracks_once(&variant, search_type, 0).await?;
                 if !fallback.is_empty() {
                     return Ok(fallback);
                 }
@@ -103,9 +104,10 @@ impl YandexApiClient {
         Ok(tracks)
     }
 
-    async fn search_tracks_once(&self, query: &str, search_type: &str) -> Result<Vec<Track>, String> {
+    async fn search_tracks_once(&self, query: &str, search_type: &str, page: u32) -> Result<Vec<Track>, String> {
+        let page_str = page.to_string();
         let response = self
-            .get_query("/search", &[("text", query), ("type", search_type), ("page", "0")])
+            .get_query("/search", &[("text", query), ("type", search_type), ("page", page_str.as_str())])
             .await?;
 
         let text = response
@@ -119,15 +121,16 @@ impl YandexApiClient {
         Ok(parse_search_tracks(&json))
     }
 
-    pub async fn search_all(&self, query: &str) -> Result<SearchAllResult, String> {
-        let primary = self.search_all_once(query).await?;
+    pub async fn search_all(&self, query: &str, page: Option<u32>) -> Result<SearchAllResult, String> {
+        let page = page.unwrap_or(0);
+        let primary = self.search_all_once(query, page).await?;
 
-        if !primary.tracks.is_empty() || !primary.artists.is_empty() {
+        if page > 0 || !primary.tracks.is_empty() || !primary.artists.is_empty() {
             return Ok(primary);
         }
 
         for variant in crate::translit::query_variants(query) {
-            let fallback = self.search_all_once(&variant).await?;
+            let fallback = self.search_all_once(&variant, 0).await?;
             if !fallback.tracks.is_empty() || !fallback.artists.is_empty() {
                 return Ok(fallback);
             }
@@ -136,9 +139,10 @@ impl YandexApiClient {
         Ok(primary)
     }
 
-    async fn search_all_once(&self, query: &str) -> Result<SearchAllResult, String> {
+    async fn search_all_once(&self, query: &str, page: u32) -> Result<SearchAllResult, String> {
+        let page_str = page.to_string();
         let response = self
-            .get_query("/search", &[("text", query), ("type", "all"), ("page", "0")])
+            .get_query("/search", &[("text", query), ("type", "all"), ("page", page_str.as_str())])
             .await?;
 
         let text = response

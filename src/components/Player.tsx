@@ -1,5 +1,7 @@
+import { useSyncExternalStore } from "react";
+import type { PlaybackClock } from "../utils/playbackTime";
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, forwardRef, useImperativeHandle, useCallback } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { Track } from "../types";
 import { useLikes } from "../context/LikesContext";
 import { parseLrc } from "../utils/lrcParser";
@@ -11,7 +13,7 @@ import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 interface PlayerProps {
   track: Track | null;
   isPlaying: boolean;
-  currentTime: number;
+  playbackClock: PlaybackClock;
   duration: number;
   volume: number;
   onVolumeChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
@@ -33,6 +35,7 @@ interface PlayerProps {
   onOpenQueue?: () => void;
   onTrackContextMenu?: (e: React.MouseEvent) => void;
   onStreamError: () => void;
+  onLyricsAvailableChange?: (trackId: string, hasLyrics: boolean) => void;
 }
 
 interface LyricsData {
@@ -41,17 +44,28 @@ interface LyricsData {
   providers?: ProviderItem[];
 }
 
+export interface PlayerNavigationState {
+  showLyricsColumn: boolean;
+  lyricsMode: "karaoke" | "plain";
+  trackId: string | null;
+}
+
 export interface PlayerHandle {
+  captureNavigation: () => PlayerNavigationState;
+  restoreExpanded: (state?: PlayerNavigationState) => void;
   openLyrics: () => void;
   openExpanded: () => void;
   closeExpanded: () => void;
   retryLoad: (autoPlay?: boolean) => void;
 }
 
+const RAPID_SKIP_WINDOW_MS = 450;
+const RAPID_SKIP_SETTLE_MS = 130;
+
 const Player = forwardRef<PlayerHandle, PlayerProps>(({
   track,
   isPlaying,
-  currentTime,
+  playbackClock,
   duration,
   volume,
   onVolumeChange,
@@ -73,15 +87,26 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   onOpenQueue,
   onTrackContextMenu,
   onStreamError,
+  onLyricsAvailableChange,
 }, ref) => {
   const [loading, setLoading] = useState(true);
 
   const [isExpanded, setIsExpanded] = useState(false);
+  const [renderExpanded, setRenderExpanded] = useState(false);
+  const [expandedClosing, setExpandedClosing] = useState(false);
   const [showLyricsColumn, setShowLyricsColumn] = useState(false);
   const [lyricsMode, setLyricsMode] = useState<"karaoke" | "plain">("karaoke");
 
-  const [lyricsData, setLyricsData] = useState<LyricsData | null>(null);
-  const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [lyricsResult, setLyricsResult] = useState<{
+    trackId: string;
+    data: LyricsData | null;
+  } | null>(null);
+  const [lyricsSpinnerTrackId, setLyricsSpinnerTrackId] = useState<string | null>(null);
+  const lyricsTrackId = track ? String(track.id) : null;
+  const lyricsReady = lyricsResult !== null && lyricsResult.trackId === lyricsTrackId;
+  const lyricsData = lyricsReady ? lyricsResult.data : null;
+  const lyricsLoading = lyricsTrackId !== null && !lyricsReady;
+  const lyricsChecking = lyricsLoading && lyricsSpinnerTrackId !== lyricsTrackId;
   const [selectedProvider, setSelectedProvider] = useState<string>("yandex");
 
   const volumeRef = useRef(volume);
@@ -93,8 +118,11 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   const onPrevTrackRef = useRef(onPrevTrack);
   onPrevTrackRef.current = onPrevTrack;
   const activeRequestIdRef = useRef(0);
-  const streamNonceRef = useRef(0);
+  const activationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const switchingTimerRef = useRef<number | null>(null);
+  const lastSwitchTrackIdRef = useRef<string | null>(null);
+  const lastTrackSwitchAtRef = useRef(0);
+  const isRapidSkipRef = useRef(false);
   const lyricsContainerRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
   const { isLiked, toggleLike } = useLikes();
@@ -103,6 +131,17 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
   useEffect(() => {
     onExpandedChange?.(isExpanded);
+    if (isExpanded) {
+      setExpandedClosing(false);
+      setRenderExpanded(true);
+    } else if (renderExpanded) {
+      setExpandedClosing(true);
+      const t = window.setTimeout(() => {
+        setRenderExpanded(false);
+        setExpandedClosing(false);
+      }, 370);
+      return () => window.clearTimeout(t);
+    }
   }, [isExpanded, onExpandedChange]);
 
   const clearSwitchingFlag = useCallback((el: HTMLAudioElement | null) => {
@@ -163,7 +202,22 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       const el = audioRef.current;
       if (!el) return;
 
-      const streamUrl = `${baseUrl}&v=${++streamNonceRef.current}`;
+      const activation = activationQueueRef.current.then(async () => {
+        if (currentRequestId !== activeRequestIdRef.current) return null;
+        return invoke<number>("activate_playback");
+      });
+
+      activationQueueRef.current = activation.then(
+        () => undefined,
+        () => undefined,
+      );
+
+      const epoch = await activation;
+
+      if (epoch === null || currentRequestId !== activeRequestIdRef.current) return;
+      if (audioRef.current !== el) return;
+
+      const streamUrl = `${baseUrl}&v=${epoch}`;
       el.volume = Math.pow(volumeRef.current / 100, 3);
       el.dataset.switching = "1";
       el.dataset.trackId = String(track.id);
@@ -208,6 +262,24 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   }, [track?.id, audioRef, playIntentRef, loadingTrackRef, clearSwitchingFlag, onStreamError]);
 
   useImperativeHandle(ref, () => ({
+    captureNavigation: () => ({
+      showLyricsColumn,
+      lyricsMode,
+      trackId: track?.id ?? null,
+    }),
+    restoreExpanded: (state?: PlayerNavigationState) => {
+      setIsExpanded(true);
+      setShowLyricsColumn(state?.showLyricsColumn ?? false);
+      if (!state?.showLyricsColumn || !track || state.trackId !== track.id) return;
+      const selected = lyricsData?.providers?.find((p) => p.source === selectedProvider);
+      const synced = selected ? selected.syncedLyrics : lyricsData?.syncedLyrics;
+      const plain = selected ? selected.plainLyrics : lyricsData?.plainLyrics;
+      if (state.lyricsMode === "karaoke" && synced) {
+        setLyricsMode("karaoke");
+      } else if (state.lyricsMode === "plain" && plain) {
+        setLyricsMode("plain");
+      }
+    },
     openLyrics: () => {
       setIsExpanded(true);
       setShowLyricsColumn(true);
@@ -222,7 +294,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     retryLoad: (autoPlay = true) => {
       loadStreamUrl(true, autoPlay);
     },
-  }), [loadStreamUrl]);
+  }), [loadStreamUrl, showLyricsColumn, lyricsMode, track?.id, lyricsData, selectedProvider]);
 
   const currentLyrics = useMemo(() => {
     if (!lyricsData) return { plainLyrics: null, syncedLyrics: null };
@@ -238,9 +310,11 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     return parseLrc(currentLyrics.syncedLyrics);
   }, [currentLyrics.syncedLyrics]);
 
-  const currentLineIndex = useMemo(() => {
-    if (parsedLyrics.length === 0) return -1;
-    const targetTime = currentTime + 0.15;
+  const getCurrentLineIndex = useCallback(() => {
+    if (!isExpanded || !showLyricsColumn || lyricsMode !== "karaoke" || parsedLyrics.length === 0) {
+      return -1;
+    }
+    const targetTime = playbackClock.getSnapshot() + 0.15;
     let idx = -1;
     for (let i = 0; i < parsedLyrics.length; i++) {
       if (targetTime >= parsedLyrics[i].time) {
@@ -250,37 +324,18 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       }
     }
     return idx;
-  }, [parsedLyrics, currentTime]);
+  }, [playbackClock, parsedLyrics, isExpanded, showLyricsColumn, lyricsMode]);
+
+  const currentLineIndex = useSyncExternalStore(
+    playbackClock.subscribe,
+    getCurrentLineIndex
+  );
 
   const prevLyricsOpenRef = useRef(false);
   const prevLyricsTrackIdRef = useRef<string | null>(null);
   const prevLyricsLoadingRef = useRef(false);
 
-  const scrollToActiveLine = useCallback((instant = false) => {
-    const container = lyricsContainerRef.current;
-    if (!container) return;
-
-    const activeEl = activeLineRef.current;
-    if (!activeEl) {
-      container.scrollTo({
-        top: 0,
-        behavior: instant ? "auto" : "smooth",
-      });
-      return;
-    }
-
-    const containerRect = container.getBoundingClientRect();
-    const activeRect = activeEl.getBoundingClientRect();
-    if (containerRect.height === 0 || activeRect.height === 0) return;
-
-    const delta = (activeRect.top - containerRect.top) - (containerRect.height / 2) + (activeRect.height / 2);
-    const targetTop = container.scrollTop + delta;
-
-    container.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: instant ? "auto" : "smooth",
-    });
-  }, []);
+  const scrollToActiveLine = useCallback((_instant = false) => {}, []);
 
   useLayoutEffect(() => {
     const isOpen = isExpanded && showLyricsColumn;
@@ -307,8 +362,30 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     if (!track) return;
 
     let cancelled = false;
+    let settleTimer: number | null = null;
 
-    if (playIntentRef.current) {
+    if (isRapidSkipRef.current) {
+      loadingTrackRef.current = true;
+      setLoading(true);
+      const audio = audioRef.current;
+      if (audio) {
+        if (switchingTimerRef.current !== null) {
+          window.clearTimeout(switchingTimerRef.current);
+          switchingTimerRef.current = null;
+        }
+        audio.dataset.switching = "1";
+        delete audio.dataset.trackId;
+        if (!audio.paused) {
+          audio.pause();
+        }
+      }
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        if (!cancelled) {
+          void loadStreamUrl(false);
+        }
+      }, RAPID_SKIP_SETTLE_MS);
+    } else if (playIntentRef.current) {
       void loadStreamUrl(false);
     } else {
       loadingTrackRef.current = true;
@@ -322,6 +399,9 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
     return () => {
       cancelled = true;
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
       loadingTrackRef.current = false;
       activeRequestIdRef.current += 1;
 
@@ -332,72 +412,156 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     };
   }, [track?.id]);
 
-  useEffect(() => {
-    if (!track) {
-      setLyricsData(null);
-      return;
+  useLayoutEffect(() => {
+    setLyricsResult(null);
+    setLyricsSpinnerTrackId(null);
+
+    if (!track) return;
+
+    const trackId = String(track.id);
+    const now = performance.now();
+    if (lastSwitchTrackIdRef.current !== trackId) {
+      const prevId = lastSwitchTrackIdRef.current;
+      const prevAt = lastTrackSwitchAtRef.current;
+      isRapidSkipRef.current =
+        prevId !== null && prevAt > 0 && now - prevAt < RAPID_SKIP_WINDOW_MS;
+      lastSwitchTrackIdRef.current = trackId;
+      lastTrackSwitchAtRef.current = now;
     }
-
-    let isCancelled = false;
-    setLyricsLoading(true);
-    setLyricsData(null);
-
     const artist = track.artists?.map((a) => a.name).join(", ") || "";
 
-    const lyricsTimer = window.setTimeout(() => {
-      if (isCancelled) return;
+    let preferred = "yandex";
+    try {
+      preferred = localStorage.getItem("wyandexmusic_preferred_lyrics_provider") || "yandex";
+    } catch {}
 
-      invoke<LyricsData>("get_lyrics", {
-      trackId: track.id,
-      artist,
-      title: track.title,
-      durationMs: track.durationMs,
-    })
-    .then((data) => {
-      if (!isCancelled) {
-        setLyricsData(data);
+    let cancelled = false;
+    let completed = false;
+    let previewShown = false;
+    let cacheMiss = false;
+    let fetchStarted = false;
+    let lyricsTimer: number | null = null;
+    let settleTimer: number | null = null;
 
-        const preferred = localStorage.getItem("wyandexmusic_preferred_lyrics_provider") || "yandex";
-        const preferredProv = data.providers?.find((p) => p.source === preferred);
-        const syncedProv = data.providers?.find((p) => p.syncedLyrics);
-        const chosen = (preferredProv?.syncedLyrics ? preferredProv : null) || syncedProv || preferredProv || data.providers?.[0];
+    const clearLyricsTimer = () => {
+      if (lyricsTimer !== null) {
+        window.clearTimeout(lyricsTimer);
+        lyricsTimer = null;
+      }
+    };
 
-        if (chosen) {
-          setSelectedProvider(chosen.source);
-          setLyricsMode(chosen.syncedLyrics ? "karaoke" : "plain");
-        } else {
-          setLyricsMode("plain");
-        }
+    const selectInitial = (data: LyricsData) => {
+      const preferredProv = data.providers?.find((p) => p.source === preferred);
+      const syncedProv = data.providers?.find((p) => p.syncedLyrics);
+      const chosen = (preferredProv?.syncedLyrics ? preferredProv : null) || syncedProv || preferredProv || data.providers?.[0];
+
+      if (chosen) {
+        setSelectedProvider(chosen.source);
+        setLyricsMode(chosen.syncedLyrics ? "karaoke" : "plain");
+      } else {
+        setLyricsMode("plain");
       }
-    })
-    .catch(() => {
-      if (!isCancelled) {
-        setLyricsData(null);
+    };
+
+    const showPreview = (data: LyricsData) => {
+      if (cancelled || completed || previewShown) return;
+      if (!data.providers?.some((provider) => provider.syncedLyrics)) return;
+
+      previewShown = true;
+      clearLyricsTimer();
+      selectInitial(data);
+      setLyricsResult({ trackId, data });
+      setLyricsSpinnerTrackId(null);
+    };
+
+    const finish = (data: LyricsData | null) => {
+      if (cancelled || completed) return;
+      completed = true;
+      clearLyricsTimer();
+
+      if (data) {
+        if (!previewShown) selectInitial(data);
+        setLyricsResult({ trackId, data });
+      } else if (!previewShown) {
+        setLyricsResult({ trackId, data: null });
       }
-    })
-    .finally(() => {
-      if (!isCancelled) {
-        setLyricsLoading(false);
-      }
+
+      setLyricsSpinnerTrackId(null);
+    };
+
+    const fetchMissing = () => {
+      if (cancelled || completed || previewShown || fetchStarted || !cacheMiss) return;
+      fetchStarted = true;
+
+      void invoke<LyricsData>("get_lyrics", {
+        trackId,
+        artist,
+        title: track.title,
+        durationMs: track.durationMs || 0,
+        preferred,
+        onPreview: new Channel<LyricsData>(showPreview),
+      }).then(finish, () => finish(null));
+    };
+
+    const startLyricsLookup = () => {
+      if (cancelled || completed) return;
+
+      lyricsTimer = window.setTimeout(() => {
+        lyricsTimer = null;
+        if (cancelled || completed || previewShown) return;
+        setLyricsSpinnerTrackId(trackId);
+      }, 350);
+
+      queueMicrotask(() => {
+        if (cancelled || completed) return;
+
+        void invoke<LyricsData | null>("get_ready_lyrics", {
+          trackId,
+          preferred,
+          onPreview: new Channel<LyricsData>(showPreview),
+        }).then(
+          (data) => {
+            if (cancelled || completed) return;
+            if (data !== null || previewShown) {
+              finish(data);
+              return;
+            }
+            cacheMiss = true;
+            fetchMissing();
+          },
+          () => {
+            if (cancelled || completed) return;
+            if (previewShown) {
+              finish(null);
+              return;
+            }
+            cacheMiss = true;
+            fetchMissing();
+          }
+        );
       });
-    }, 350);
+    };
+
+    if (isRapidSkipRef.current) {
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        startLyricsLookup();
+      }, RAPID_SKIP_SETTLE_MS);
+    } else {
+      startLyricsLookup();
+    }
 
     return () => {
-      isCancelled = true;
-      window.clearTimeout(lyricsTimer);
+      cancelled = true;
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      clearLyricsTimer();
     };
   }, [track?.id, track?.durationMs]);
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setIsExpanded(false);
-    };
-    if (isExpanded) window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isExpanded]);
-
-  useEffect(() => {
-    if (!("mediaSession" in navigator) || !track) return;
+    if (!("mediaSession" in navigator) || navigator.userAgent.includes("Linux") || !track) return;
 
     const artistNames = track.artists?.map(a => a.name).join(", ") || "Неизвестный исполнитель";
     const coverUrl = coverUrlOf(track.coverUri, 300) ?? "";
@@ -437,7 +601,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   }, [track?.id, audioRef]);
 
   useEffect(() => {
-    if (!("mediaSession" in navigator) || !track) return;
+    if (!("mediaSession" in navigator) || navigator.userAgent.includes("Linux") || !track) return;
     navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
   }, [isPlaying, track?.id]);
 
@@ -481,6 +645,12 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
 
   const coverUrl = track ? getCoverUrl(track.coverUri) : undefined;
 
+  const hasAnyLyrics = Boolean(currentLyrics.syncedLyrics || currentLyrics.plainLyrics);
+  useEffect(() => {
+    if (!lyricsTrackId || !lyricsReady) return;
+    onLyricsAvailableChange?.(lyricsTrackId, hasAnyLyrics);
+  }, [lyricsTrackId, lyricsReady, hasAnyLyrics, onLyricsAvailableChange]);
+
   if (!track) {
     return null;
   }
@@ -489,24 +659,19 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
   const hasPlain = !!currentLyrics.plainLyrics;
   const artistNames = track.artists?.map((a) => a.name).join(", ") || "Неизвестный исполнитель";
 
-  const handleArtistClickAction = () => {
-    if (track.artists?.[0]?.id && onArtistClick) {
-      setIsExpanded(false);
-      onArtistClick(track.artists[0].id);
-    }
-  };
-
   return (
     <>
-    {isExpanded && (
+    {renderExpanded && (
       <ExpandedPlayer
+      isClosing={expandedClosing}
       title={track.title}
       artistNames={artistNames}
+      artists={track.artists}
       coverUrl={coverUrl}
       isPlaying={isPlaying}
       repeat={repeat}
       trackIsLiked={trackIsLiked}
-      currentTime={currentTime}
+      playbackClock={playbackClock}
       duration={duration}
       volume={volume}
       onVolumeChange={onVolumeChange}
@@ -515,6 +680,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       lyricsMode={lyricsMode}
       setLyricsMode={setLyricsMode}
       lyricsLoading={lyricsLoading}
+      lyricsChecking={lyricsChecking}
       parsedLyrics={parsedLyrics}
       plainLyrics={currentLyrics.plainLyrics}
       currentLineIndex={currentLineIndex}
@@ -535,13 +701,14 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
         }
       }}
       onClose={() => setIsExpanded(false)}
+      onOpenQueue={onOpenQueue}
       onPrev={handlePrevious}
       onPlayPause={onPlayPause}
       onNext={() => onNextTrack(true)}
       onLikeClick={handleLikeClick}
       onRepeatToggle={onRepeatToggle}
       onToggleLyricsColumn={() => setShowLyricsColumn(!showLyricsColumn)}
-      onArtistClick={handleArtistClickAction}
+      onArtistClick={onArtistClick}
       onSeek={handleSeek}
       onLineClick={handleLineClick}
       onTrackContextMenu={onTrackContextMenu}
@@ -552,13 +719,14 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       <BottomBar
       title={track.title}
       artistNames={artistNames}
+      artists={track.artists}
       coverUrl={coverUrl}
       trackIsLiked={trackIsLiked}
       isPlaying={isPlaying}
       loading={loading}
       repeat={repeat}
       shuffle={shuffle}
-      currentTime={currentTime}
+      playbackClock={playbackClock}
       duration={duration}
       volume={volume}
       hasPlain={hasPlain}
@@ -568,7 +736,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
         setIsExpanded(true);
         setShowLyricsColumn(false);
       }}
-      onArtistClick={handleArtistClickAction}
+      onArtistClick={onArtistClick}
       onLikeClick={handleLikeClick}
       onShuffleToggle={onShuffleToggle}
       onPrev={handlePrevious}

@@ -1,11 +1,50 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
+  type RefObject,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Music2, Disc3, Radio } from "lucide-react";
 import TrackList from "./TrackList";
 import { Track } from "../types";
 import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
 
+export interface ArtistNavigationState {
+  artistId: number;
+  activeTab: ArtistTab;
+  scrollTop: number;
+  visibleTrackCount: number;
+  visibleAlbumsCount: number;
+  tracksPage: number;
+  albumsPage: number;
+}
+
+export interface ArtistNavigationHandle {
+  capture: () => ArtistNavigationState;
+}
+
+export interface ArtistCacheEntry {
+  artistId: number;
+  fetchedAt: number;
+  info: ArtistInfo;
+  allTracks: Track[];
+  allAlbums: Album[];
+  tracksPage: number;
+  albumsPage: number;
+  tracksHasMore: boolean;
+  albumsHasMore: boolean;
+}
+
 interface ArtistViewProps {
+  navigationRef?: Ref<ArtistNavigationHandle>;
+  initialNavigation?: ArtistNavigationState;
+  scrollContainerRef: RefObject<HTMLElement | null>;
+  artistCacheRef: RefObject<ArtistCacheEntry[]>;
   artistId: number;
   onBack: () => void;
   onPlayTrack: (track: Track, tracks?: Track[]) => void;
@@ -39,59 +78,262 @@ type ArtistTab = "popular" | "tracks" | "albums";
 
 const TRACKS_PAGE_SIZE = 25;
 const ALBUMS_PAGE_SIZE = 24;
+const ARTIST_CACHE_TTL_MS = 120_000;
+const ARTIST_CACHE_LIMIT = 2;
+const ARTIST_CACHE_TRACK_LIMIT = 300;
+const ARTIST_CACHE_ALBUM_LIMIT = 240;
+const ARTIST_RESTORE_PAGE_LIMIT = 6;
 
-export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtistWave, onAlbumClick }: ArtistViewProps) {
-  const [info, setInfo] = useState<ArtistInfo | null>(null);
-  const [activeTab, setActiveTab] = useState<ArtistTab>("popular");
+function readArtistCache(
+  entries: ArtistCacheEntry[],
+  artistId: number
+): ArtistCacheEntry | undefined {
+  const now = Date.now();
 
-  const [allTracks, setAllTracks] = useState<Track[]>([]);
-  const [tracksPage, setTracksPage] = useState(0);
-  const [tracksHasMore, setTracksHasMore] = useState(true);
+  return entries.find((entry) => {
+    const age = now - entry.fetchedAt;
+    return entry.artistId === artistId &&
+      age >= 0 &&
+      age < ARTIST_CACHE_TTL_MS;
+  });
+}
+
+function updateArtistCache(
+  entries: ArtistCacheEntry[],
+  next: ArtistCacheEntry
+): ArtistCacheEntry[] {
+  const now = Date.now();
+
+  const others = entries.filter((entry) => {
+    const age = now - entry.fetchedAt;
+    return entry.artistId !== next.artistId &&
+      age >= 0 &&
+      age < ARTIST_CACHE_TTL_MS;
+  });
+
+  if (
+    next.allTracks.length > ARTIST_CACHE_TRACK_LIMIT ||
+    next.allAlbums.length > ARTIST_CACHE_ALBUM_LIMIT ||
+    next.info.popular_tracks.length > ARTIST_CACHE_TRACK_LIMIT ||
+    next.info.albums.length > ARTIST_CACHE_ALBUM_LIMIT ||
+    next.fetchedAt > now ||
+    now - next.fetchedAt >= ARTIST_CACHE_TTL_MS
+  ) {
+    return others.slice(0, ARTIST_CACHE_LIMIT);
+  }
+
+  return [next, ...others].slice(0, ARTIST_CACHE_LIMIT);
+}
+
+export default function ArtistView({
+  artistId,
+  onBack,
+  onPlayTrack,
+  onStartArtistWave,
+  onAlbumClick,
+  navigationRef,
+  initialNavigation,
+  scrollContainerRef,
+  artistCacheRef,
+}: ArtistViewProps) {
+  const [initial] = useState(() =>
+    initialNavigation?.artistId === artistId ? initialNavigation : undefined
+  );
+
+  const [cached] = useState(() =>
+    readArtistCache(artistCacheRef.current, artistId)
+  );
+
+  const [info, setInfo] = useState<ArtistInfo | null>(cached?.info ?? null);
+  const [activeTab, setActiveTab] = useState<ArtistTab>(
+    initial?.activeTab ?? "popular"
+  );
+
+  const [allTracks, setAllTracks] = useState<Track[]>(cached?.allTracks ?? []);
+  const [tracksPage, setTracksPage] = useState(cached?.tracksPage ?? 0);
+  const [tracksHasMore, setTracksHasMore] = useState(cached?.tracksHasMore ?? true);
   const [loadingTracks, setLoadingTracks] = useState(false);
 
-  const [allAlbums, setAllAlbums] = useState<Album[]>([]);
-  const [albumsPage, setAlbumsPage] = useState(0);
-  const [albumsHasMore, setAlbumsHasMore] = useState(true);
+  const [allAlbums, setAllAlbums] = useState<Album[]>(cached?.allAlbums ?? []);
+  const [albumsPage, setAlbumsPage] = useState(cached?.albumsPage ?? 0);
+  const [albumsHasMore, setAlbumsHasMore] = useState(cached?.albumsHasMore ?? true);
   const [loadingAlbums, setLoadingAlbums] = useState(false);
-  const [visibleAlbumsCount, setVisibleAlbumsCount] = useState(24);
-  const albumSentinelRef = useRef<HTMLDivElement | null>(null);
 
-  const [loading, setLoading] = useState(true);
+  const [visibleAlbumsCount, setVisibleAlbumsCount] = useState(
+    initial?.visibleAlbumsCount ?? ALBUMS_PAGE_SIZE
+  );
+
   const [error, setError] = useState("");
-  const activeArtistRef = useRef(artistId);
-  activeArtistRef.current = artistId;
+  const loading = !info && !error;
+
+  const albumSentinelRef = useRef<HTMLDivElement | null>(null);
+  const activeArtistRef = useRef<number | null>(artistId);
+  const fetchedAtRef = useRef(cached?.fetchedAt ?? 0);
+  const requestedTrackPageRef = useRef(-1);
+  const requestedAlbumPageRef = useRef(-1);
+  const tracksFailedRef = useRef(false);
+  const albumsFailedRef = useRef(false);
+
+  const visibleTrackCountRef = useRef(
+    initial?.visibleTrackCount ?? TRACKS_PAGE_SIZE
+  );
+
+  const pendingScrollRef = useRef<number | null>(initial?.scrollTop ?? 0);
+
+  const [restoreTarget, setRestoreTarget] = useState(() => ({
+    tracks: initial?.activeTab === "tracks"
+      ? Math.min(initial.tracksPage, ARTIST_RESTORE_PAGE_LIMIT)
+      : 0,
+    albums: initial?.activeTab === "albums"
+      ? Math.min(initial.albumsPage, ARTIST_RESTORE_PAGE_LIMIT)
+      : 0,
+  }));
+
+  const restoringTracks = activeTab === "tracks" &&
+    tracksHasMore && tracksPage < restoreTarget.tracks;
+
+  const restoringAlbums = activeTab === "albums" &&
+    albumsHasMore && albumsPage < restoreTarget.albums;
+
+  const restoringPages = restoringTracks || restoringAlbums;
+
+  const handleVisibleTrackCount = useCallback((count: number) => {
+    visibleTrackCountRef.current = count;
+  }, []);
+
+  const changeTab = useCallback((tab: ArtistTab) => {
+    if (tab === activeTab) return;
+
+    pendingScrollRef.current = null;
+    setRestoreTarget({ tracks: 0, albums: 0 });
+    setActiveTab(tab);
+  }, [activeTab]);
+
+  useImperativeHandle(navigationRef, () => ({
+    capture: () => ({
+      artistId,
+      activeTab,
+      visibleTrackCount: visibleTrackCountRef.current,
+      visibleAlbumsCount,
+      tracksPage: Math.max(tracksPage, restoreTarget.tracks),
+      albumsPage: Math.max(albumsPage, restoreTarget.albums),
+      scrollTop: Math.max(
+        0,
+        pendingScrollRef.current ?? scrollContainerRef.current?.scrollTop ?? 0
+      ),
+    }),
+  }), [
+    artistId,
+    activeTab,
+    visibleAlbumsCount,
+    tracksPage,
+    albumsPage,
+    restoreTarget,
+    scrollContainerRef,
+  ]);
+
+  useLayoutEffect(() => {
+    activeArtistRef.current = artistId;
+
+    return () => {
+      activeArtistRef.current = null;
+    };
+  }, [artistId]);
 
   useEffect(() => {
-    let cancelled = false;
-    setActiveTab("popular");
-    setAllTracks([]);
-    setTracksPage(0);
-    setTracksHasMore(true);
-    setAllAlbums([]);
-    setAlbumsPage(0);
-    setAlbumsHasMore(true);
-    setVisibleAlbumsCount(24);
-    setLoading(true);
-    setError("");
+    if (info) return;
 
-    invoke<ArtistInfo>("get_artist_info", { artistId: String(artistId) })
-      .then((data) => {
-        if (!cancelled) setInfo(data);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    let cancelled = false;
+
+    const loadInfo = async () => {
+      try {
+        const data = await invoke<ArtistInfo>("get_artist_info", {
+          artistId: String(artistId),
+        });
+
+        if (cancelled || activeArtistRef.current !== artistId) return;
+
+        fetchedAtRef.current = Date.now();
+        setInfo(data);
+      } catch (err) {
+        if (!cancelled && activeArtistRef.current === artistId) {
+          setError(String(err) || "Ошибка загрузки исполнителя");
+        }
+      }
+    };
+
+    queueMicrotask(() => {
+      if (!cancelled) void loadInfo();
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [artistId]);
+  }, [artistId, info]);
+
+  useLayoutEffect(() => {
+    if (!info || !fetchedAtRef.current) return;
+    if (tracksFailedRef.current || albumsFailedRef.current) return;
+
+    artistCacheRef.current = updateArtistCache(artistCacheRef.current, {
+      artistId,
+      fetchedAt: fetchedAtRef.current,
+      info,
+      allTracks,
+      allAlbums,
+      tracksPage,
+      albumsPage,
+      tracksHasMore,
+      albumsHasMore,
+    });
+  }, [
+    artistId,
+    info,
+    allTracks,
+    allAlbums,
+    tracksPage,
+    albumsPage,
+    tracksHasMore,
+    albumsHasMore,
+    artistCacheRef,
+  ]);
+
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    const target = pendingScrollRef.current;
+
+    if (!container || target === null || !info || restoringPages) return;
+
+    if (activeTab === "tracks" && !allTracks.length && tracksHasMore) return;
+    if (activeTab === "albums" && !allAlbums.length && albumsHasMore) return;
+
+    const maximum = Math.max(
+      0,
+      container.scrollHeight - container.clientHeight
+    );
+
+    container.scrollTo({
+      top: Math.min(target, maximum),
+      behavior: "instant",
+    });
+
+    pendingScrollRef.current = null;
+  }, [
+    info,
+    activeTab,
+    restoringPages,
+    allTracks.length,
+    allAlbums.length,
+    tracksHasMore,
+    albumsHasMore,
+    scrollContainerRef,
+  ]);
 
   const loadMoreTracks = useCallback(async () => {
     if (loadingTracks || !tracksHasMore) return;
+    if (activeArtistRef.current !== artistId) return;
+    if (requestedTrackPageRef.current >= tracksPage) return;
+    requestedTrackPageRef.current = tracksPage;
     const reqArtist = artistId;
     try {
       setLoadingTracks(true);
@@ -111,8 +353,9 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
       if (batch.length < TRACKS_PAGE_SIZE) {
         setTracksHasMore(false);
       }
-    } catch (err) {
-      console.error("Failed to load artist tracks:", err);
+    } catch {
+      if (activeArtistRef.current !== reqArtist) return;
+      tracksFailedRef.current = true;
       setTracksHasMore(false);
     } finally {
       if (activeArtistRef.current === reqArtist) {
@@ -123,6 +366,9 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
 
   const loadMoreAlbums = useCallback(async () => {
     if (loadingAlbums || !albumsHasMore) return;
+    if (activeArtistRef.current !== artistId) return;
+    if (requestedAlbumPageRef.current >= albumsPage) return;
+    requestedAlbumPageRef.current = albumsPage;
     const reqArtist = artistId;
     try {
       setLoadingAlbums(true);
@@ -148,8 +394,9 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
       if (batch.length < ALBUMS_PAGE_SIZE) {
         setAlbumsHasMore(false);
       }
-    } catch (err) {
-      console.error("Failed to load artist albums:", err);
+    } catch {
+      if (activeArtistRef.current !== reqArtist) return;
+      albumsFailedRef.current = true;
       if (albumsPage === 0 && info?.albums?.length) {
         setAllAlbums(info.albums);
       }
@@ -162,16 +409,42 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
   }, [artistId, albumsPage, albumsHasMore, loadingAlbums, info]);
 
   useEffect(() => {
-    if (activeTab === "tracks" && allTracks.length === 0 && tracksHasMore && !loadingTracks) {
-      loadMoreTracks();
+    if (!info) return;
+
+    if (
+      activeTab === "tracks" &&
+      (allTracks.length === 0 || restoringTracks) &&
+      tracksHasMore &&
+      !loadingTracks
+    ) {
+      void loadMoreTracks();
     }
-    if (activeTab === "albums" && allAlbums.length === 0 && albumsHasMore && !loadingAlbums) {
-      loadMoreAlbums();
+
+    if (
+      activeTab === "albums" &&
+      (allAlbums.length === 0 || restoringAlbums) &&
+      albumsHasMore &&
+      !loadingAlbums
+    ) {
+      void loadMoreAlbums();
     }
-  }, [activeTab, allTracks.length, tracksHasMore, loadingTracks, loadMoreTracks, allAlbums.length, albumsHasMore, loadingAlbums, loadMoreAlbums]);
+  }, [
+    info,
+    activeTab,
+    allTracks.length,
+    tracksHasMore,
+    loadingTracks,
+    loadMoreTracks,
+    allAlbums.length,
+    albumsHasMore,
+    loadingAlbums,
+    loadMoreAlbums,
+    restoringTracks,
+    restoringAlbums,
+  ]);
 
   useEffect(() => {
-    if (activeTab !== "albums") return;
+    if (activeTab !== "albums" || restoringPages) return;
     const node = albumSentinelRef.current;
     if (!node) return;
     const observer = new IntersectionObserver(
@@ -187,7 +460,7 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [activeTab, visibleAlbumsCount, allAlbums.length, albumsHasMore, loadingAlbums, loadMoreAlbums]);
+  }, [activeTab, visibleAlbumsCount, allAlbums.length, albumsHasMore, loadingAlbums, loadMoreAlbums, restoringPages]);
 
   const getArtistCoverUrl = (uri?: string) => {
     if (!uri) return undefined;
@@ -230,7 +503,7 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
   ];
 
   const renderAlbumGrid = (albumsList: Album[]) => (
-    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4.5">
+    <div className="nx-grid grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4.5">
       {albumsList.map((album) => {
         const albumCoverUrl = getAlbumCoverUrl(album.coverUri);
         return (
@@ -266,7 +539,7 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
 
   return (
     <div className="space-y-6 select-none max-w-5xl">
-      <div className="glass-strong rounded-2xl p-6 sm:p-8">
+      <div className="nx-hero glass-strong rounded-2xl p-6 sm:p-8">
         <button
           onClick={onBack}
           className="flex items-center space-x-2 text-[var(--text-secondary)] hover:text-white transition mb-4 sm:mb-6"
@@ -319,11 +592,11 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
         </div>
       </div>
 
-      <div className="flex items-center space-x-6 border-b border-white/10">
+      <div className="nx-tabs flex items-center space-x-6 border-b border-white/10">
         {tabs.map((tab) => (
           <button
             key={tab.key}
-            onClick={() => setActiveTab(tab.key)}
+            onClick={() => changeTab(tab.key)}
             className={`relative pb-2.5 text-xs sm:text-sm font-bold transition-colors ${
               activeTab === tab.key ? "text-[#ffcc00]" : "text-white/45 hover:text-white"
             }`}
@@ -342,7 +615,7 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
             <div className="flex items-center justify-between mb-3 sm:mb-4">
               <h2 className="text-lg sm:text-2xl font-bold text-white">Популярные треки</h2>
               <button
-                onClick={() => setActiveTab("tracks")}
+                onClick={() => changeTab("tracks")}
                 className="text-xs sm:text-sm font-medium text-[var(--text-secondary)] hover:text-white transition"
               >
                 Все треки
@@ -356,7 +629,7 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
               <div className="flex items-center justify-between mb-3 sm:mb-4">
                 <h2 className="text-lg sm:text-2xl font-bold text-white">Альбомы</h2>
                 <button
-                  onClick={() => setActiveTab("albums")}
+                  onClick={() => changeTab("albums")}
                   className="text-xs sm:text-sm font-medium text-[var(--text-secondary)] hover:text-white transition"
                 >
                   Все альбомы
@@ -370,7 +643,7 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
 
       {activeTab === "tracks" && (
         <div>
-          {allTracks.length === 0 && loadingTracks ? (
+          {restoringTracks || (allTracks.length === 0 && (loadingTracks || tracksHasMore)) ? (
             <div className="flex items-center justify-center py-16">
               <div className="w-8 h-8 border-3 border-[#ffcc00] border-t-transparent rounded-full animate-spin" />
             </div>
@@ -379,6 +652,8 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
           ) : (
             <TrackList
               tracks={allTracks}
+              initialVisibleCount={visibleTrackCountRef.current}
+              onVisibleCountChange={handleVisibleTrackCount}
               onPlayTrack={onPlayTrack}
               hasMore={tracksHasMore}
               loadingMore={loadingTracks}
@@ -390,7 +665,7 @@ export default function ArtistView({ artistId, onBack, onPlayTrack, onStartArtis
 
       {activeTab === "albums" && (
         <div>
-          {allAlbums.length === 0 && loadingAlbums ? (
+          {restoringAlbums || (allAlbums.length === 0 && (loadingAlbums || albumsHasMore)) ? (
             <div className="flex items-center justify-center py-16">
               <div className="w-8 h-8 border-3 border-[#ffcc00] border-t-transparent rounded-full animate-spin" />
             </div>

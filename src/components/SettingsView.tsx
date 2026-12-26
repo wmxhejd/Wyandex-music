@@ -1,7 +1,16 @@
+import {
+    createContext as createAccountContext,
+    useContext as useAccountContext,
+    useCallback as useAccountCallback,
+    useRef as useAccountRef,
+    type ReactNode as AccountChildren,
+} from "react";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { LogOut, Sun, Image as ImageIcon, ArrowLeft, ChevronRight, Radio, Heart, ListMusic, History, Search, Settings as SettingsIcon, Sparkles, Activity, Gauge, Maximize2, Mic2, Check, Type, X, Volume2 } from "lucide-react";
+import { LogOut, Sun, Image as ImageIcon, ArrowLeft, ChevronRight, Radio, Heart, ListMusic, History, Search, Settings as SettingsIcon, Sparkles, Activity, Gauge, Maximize2, Mic2, Check, Type, X, Volume2, Orbit } from "lucide-react";
 import { readFont, saveFont, filterFonts, getFontStack, paginateFonts, FONT_PAGE_SIZE, DEFAULT_FONT_NAME } from "../utils/fonts";
+import { useBgSettings, saveBgSettings, type AuraStyle } from "../utils/bgSettings";
+import EditableNumber from "./EditableNumber";
 
 interface SettingsViewProps {
     onLogout: () => void;
@@ -15,15 +24,90 @@ interface AccountData {
     hasPlus?: boolean;
 }
 
+
+interface AccountContextValue {
+    account: AccountData | null;
+    refresh: () => void;
+    failed: boolean;
+}
+
+const ACCOUNT_REFRESH_MS = 5 * 60 * 1000;
+
+const AccountContext = createAccountContext<AccountContextValue | null>(null);
+
+export function AccountProvider({ children }: { children: AccountChildren }) {
+    const [account, setAccount] = useState<AccountData | null>(null);
+    const [failed, setFailed] = useState(false);
+    const requestRef = useAccountRef<Promise<void> | null>(null);
+    const loadedAtRef = useAccountRef(0);
+    const mountedRef = useAccountRef(true);
+    const avatarRef = useAccountRef<HTMLImageElement | null>(null);
+
+    const refresh = useAccountCallback(() => {
+        if (requestRef.current) return;
+        if (loadedAtRef.current && Date.now() - loadedAtRef.current < ACCOUNT_REFRESH_MS) return;
+
+        setFailed(false);
+
+        const request = invoke<AccountData>("get_account_info")
+            .then((data) => {
+                if (!mountedRef.current) return;
+
+                loadedAtRef.current = Date.now();
+                setAccount(data);
+
+                if (data.avatarUrl) {
+                    const avatar = new Image();
+                    avatar.decoding = "async";
+                    avatar.src = data.avatarUrl;
+                    avatarRef.current = avatar;
+                } else {
+                    avatarRef.current = null;
+                }
+            })
+            .catch(() => {
+                if (mountedRef.current) setFailed(true);
+            })
+            .finally(() => {
+                if (requestRef.current === request) {
+                    requestRef.current = null;
+                }
+            });
+
+        requestRef.current = request;
+    }, []);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        refresh();
+
+        return () => {
+            mountedRef.current = false;
+        };
+    }, [refresh]);
+
+    return (
+        <AccountContext.Provider value={{ account, refresh, failed }}>
+            {children}
+        </AccountContext.Provider>
+    );
+}
+
+function useAccount() {
+    const context = useAccountContext(AccountContext);
+    if (!context) throw new Error("AccountProvider is missing");
+    return context;
+}
+
 interface TabGlowConfig {
     glowEnabled: boolean;
     cosmosEnabled: boolean;
     brightness: number;
 }
 
-type TabKey = "wave" | "expanded" | "liked" | "playlists" | "history" | "search" | "settings" | "lyrics" | "fonts" | "audio";
+type TabKey = "wave" | "expanded" | "liked" | "playlists" | "history" | "search" | "settings" | "lyrics" | "fonts" | "audio" | "aura" | "cosmos";
 
-const DEFAULT_CONFIGS: Record<Exclude<TabKey, "lyrics" | "fonts" | "audio">, TabGlowConfig> = {
+const DEFAULT_CONFIGS: Record<Exclude<TabKey, "lyrics" | "fonts" | "audio" | "aura" | "cosmos">, TabGlowConfig> = {
     wave: { glowEnabled: true, cosmosEnabled: true, brightness: 100 },
     expanded: { glowEnabled: true, cosmosEnabled: true, brightness: 100 },
     liked: { glowEnabled: true, cosmosEnabled: true, brightness: 100 },
@@ -34,14 +118,8 @@ const DEFAULT_CONFIGS: Record<Exclude<TabKey, "lyrics" | "fonts" | "audio">, Tab
 };
 
 export default function SettingsView({ onLogout }: SettingsViewProps) {
-    const [account, setAccount] = useState<AccountData | null>(() => {
-        try {
-            const cached = sessionStorage.getItem("ym_account_cache");
-            return cached ? JSON.parse(cached) : null;
-        } catch {
-            return null;
-        }
-    });
+    const { account, refresh, failed } = useAccount();
+    const bg = useBgSettings();
     const [currentSubpage, setCurrentSubpage] = useState<"main" | TabKey>("main");
 
     const [masterEnabled, setMasterEnabled] = useState<boolean>(() => {
@@ -111,13 +189,8 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
     });
 
     useEffect(() => {
-        invoke<AccountData>("get_account_info")
-        .then((data) => {
-            setAccount(data);
-            try { sessionStorage.setItem("ym_account_cache", JSON.stringify(data)); } catch {}
-        })
-        .catch(() => {});
-    }, []);
+        refresh();
+    }, [refresh]);
 
     useEffect(() => {
         let cancelled = false;
@@ -216,9 +289,10 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
     const name = account?.displayName || account?.login || "Пользователь";
 
     const subpages: { key: TabKey; label: string; icon: any }[] = [
+        { key: "aura" as TabKey, label: "Аура", icon: Sparkles },
+        { key: "cosmos" as TabKey, label: "Космос", icon: Orbit },
         { key: "wave", label: "Моя волна", icon: Radio },
         { key: "expanded", label: "Полноэкранный плеер", icon: Maximize2 },
-        { key: "audio", label: "Качество звука", icon: Volume2 },
         { key: "lyrics", label: "Тексты и караоке", icon: Mic2 },
         { key: "fonts", label: "Шрифт", icon: Type },
         { key: "liked", label: "Любимые треки", icon: Heart },
@@ -236,6 +310,88 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
         { id: "karalyr", name: "Karalyr (Построчные тайминги)" },
         { id: "lyricsovh", name: "Lyrics.ovh (Текстовая база)" },
     ];
+
+    if (currentSubpage === "aura") {
+        const styles: { id: AuraStyle; name: string }[] = [
+            { id: "silk", name: "Шёлк" },
+            { id: "horizon", name: "Горизонт" },
+            { id: "corona", name: "Корона" },
+            { id: "minimal", name: "Дымка" },
+        ];
+        const rangeRow = (label: string, val: number, min: number, max: number, step: number, unit: string, onChange: (v: number) => void) => (
+            <div className="space-y-2 py-1.5">
+            <div className="flex items-center justify-between">
+            <span className="text-xs sm:text-sm text-white/75">{label}</span>
+            <EditableNumber value={val} min={min} max={max} step={step} unit={unit} onChange={onChange} className="text-xs font-mono text-white/65 hover:text-white transition-colors cursor-text" />
+            </div>
+            <input type="range" min={min} max={max} step={step} value={val} onChange={(e) => onChange(parseFloat(e.target.value))} className="w-full nx-range-white" />
+            </div>
+        );
+        return (
+            <div className="max-w-xl space-y-7 select-none pt-4 pb-24">
+            <button onClick={() => setCurrentSubpage("main")} className="flex items-center gap-2 text-white/50 hover:text-white transition-colors cursor-pointer">
+            <ArrowLeft className="w-4 h-4 aspect-square shrink-0" />
+            <span className="text-xs sm:text-sm font-medium">Назад</span>
+            </button>
+            <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">Аура</h1>
+            <div className="space-y-4 pt-4 border-t border-white/[0.08]">
+            <div className="flex flex-wrap gap-5 border-b border-white/[0.08]">
+            {styles.map((st) => (
+                <button
+                key={st.id}
+                type="button"
+                onClick={() => saveBgSettings({ auraStyle: st.id })}
+                className={`pb-2.5 text-sm font-semibold transition-colors cursor-pointer bg-transparent border-none ${bg.auraStyle === st.id ? "text-white" : "text-white/40 hover:text-white/80"}`}
+                style={{ borderBottom: bg.auraStyle === st.id ? "2px solid #ffffff" : "2px solid transparent" }}
+                >
+                <span>{st.name}</span>
+                </button>
+            ))}
+            </div>
+            {rangeRow("Насыщенность", bg.auraSaturation, 40, 160, 2, "%", (v) => saveBgSettings({ auraSaturation: v }))}
+            {rangeRow("Остаток света на паузе", bg.auraPauseDim, 0, 100, 2, "%", (v) => saveBgSettings({ auraPauseDim: v }))}
+            </div>
+            </div>
+        );
+    }
+
+    if (currentSubpage === "cosmos") {
+        const toggleRow = (label: string, val: boolean, onClick: () => void) => (
+            <div onClick={onClick} className="flex items-center justify-between py-2.5 cursor-pointer">
+            <span className="text-sm font-medium text-white/90">{label}</span>
+            <div className={`w-10 h-5 rounded-full transition-colors flex items-center px-0.5 shrink-0 ${val ? "bg-white" : "bg-white/15"}`}>
+            <div className={`w-4 h-4 rounded-full transition-transform ${val ? "translate-x-5 bg-black" : "translate-x-0 bg-white/55"}`} />
+            </div>
+            </div>
+        );
+        const rangeRow = (label: string, val: number, min: number, max: number, step: number, unit: string, onChange: (v: number) => void) => (
+            <div className="space-y-2 py-1.5">
+            <div className="flex items-center justify-between">
+            <span className="text-xs sm:text-sm text-white/75">{label}</span>
+            <EditableNumber value={val} min={min} max={max} step={step} unit={unit} onChange={onChange} className="text-xs font-mono text-white/65 hover:text-white transition-colors cursor-text" />
+            </div>
+            <input type="range" min={min} max={max} step={step} value={val} onChange={(e) => onChange(parseFloat(e.target.value))} className="w-full nx-range-white" />
+            </div>
+        );
+        return (
+            <div className="max-w-xl space-y-7 select-none pt-4 pb-24">
+            <button onClick={() => setCurrentSubpage("main")} className="flex items-center gap-2 text-white/50 hover:text-white transition-colors cursor-pointer">
+            <ArrowLeft className="w-4 h-4 aspect-square shrink-0" />
+            <span className="text-xs sm:text-sm font-medium">Назад</span>
+            </button>
+            <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">Космос</h1>
+            <div className="space-y-3 pt-4 border-t border-white/[0.08]">
+            {rangeRow("Плотность звёзд", bg.cosmosDensity, 25, 240, 5, "", (v) => saveBgSettings({ cosmosDensity: v }))}
+            {rangeRow("Яркость звёзд", bg.cosmosBrightness, 15, 130, 5, "%", (v) => saveBgSettings({ cosmosBrightness: v }))}
+            {rangeRow("Звёзды сквозь ауру", bg.starOverAura, 0, 100, 5, "%", (v) => saveBgSettings({ starOverAura: v }))}
+            {rangeRow("Дрейф неба", bg.cosmosDrift, 0, 2, 0.1, "x", (v) => saveBgSettings({ cosmosDrift: v }))}
+            {toggleRow("Метеоры", bg.cosmosMeteors, () => saveBgSettings({ cosmosMeteors: !bg.cosmosMeteors }))}
+            {toggleRow("Туманность", bg.cosmosNebula, () => saveBgSettings({ cosmosNebula: !bg.cosmosNebula }))}
+            {toggleRow("Плёночное зерно", bg.cosmosGrain, () => saveBgSettings({ cosmosGrain: !bg.cosmosGrain }))}
+            </div>
+            </div>
+        );
+    }
 
     if (currentSubpage === "audio") {
         const qualities = [
@@ -274,7 +430,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
                         setAudioQuality(q.id);
                         localStorage.setItem("wyandexmusic_audio_quality", q.id);
                     }}
-                    className={`flex items-center justify-between p-3 sm:p-3.5 rounded-2xl cursor-pointer transition-all ${
+                    className={`flex items-center justify-between py-3 cursor-pointer transition-all border-b border-white/[0.06] ${
                         isSelected
                         ? "bg-white/[0.08] text-white border border-white/15"
                         : "bg-white/[0.02] text-white/60 hover:text-white hover:bg-white/[0.04] border border-transparent"
@@ -454,7 +610,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
                     <div
                     key={p.id}
                     onClick={() => handleSelectPreferredProvider(p.id)}
-                    className={`flex items-center justify-between p-3 sm:p-3.5 rounded-2xl cursor-pointer transition-all ${
+                    className={`flex items-center justify-between py-3 cursor-pointer transition-all border-b border-white/[0.06] ${
                         isSelected
                         ? "bg-white/[0.08] text-white border border-white/15"
                         : "bg-white/[0.02] text-white/60 hover:text-white hover:bg-white/[0.04] border border-transparent"
@@ -532,7 +688,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
             className="flex items-center justify-between py-2 cursor-pointer"
             >
             <div className="flex items-center space-x-3">
-            <Radio className="w-4 h-4 sm:w-5 sm:h-5 aspect-square text-[#ffcc00] shrink-0" />
+            <Orbit className="w-4 h-4 sm:w-5 sm:h-5 aspect-square text-[#ffcc00] shrink-0" />
             <div>
             <span className="text-xs sm:text-sm text-white font-semibold block">Фоновый космос</span>
             <p className="text-[11px] sm:text-xs text-white/40 mt-0.5">Звездное небо во время тишины или без ауры</p>
@@ -556,7 +712,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
                 <div className="space-y-2.5 sm:space-y-3 pt-2">
                 <div className="flex items-center justify-between">
                 <span className="text-xs text-white/70">Яркость свечения</span>
-                <span className="text-xs font-mono font-bold text-white/70">{currentCfg.brightness}%</span>
+                <EditableNumber value={currentCfg.brightness} min={0} max={100} step={1} unit="%" onChange={(v) => updateTabConfig(currentSubpage, { brightness: v })} className="text-xs font-mono font-bold text-white/75 hover:text-white transition-colors cursor-text" />
                 </div>
                 <input
                 type="range"
@@ -581,6 +737,8 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
         </h1>
         </div>
 
+
+
         <div className="flex items-center space-x-4 sm:space-x-5">
         {account?.avatarUrl ? (
             <img
@@ -598,7 +756,17 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
         {name}
         </h2>
         <p className={`text-[11px] sm:text-xs font-semibold mt-0.5 ${account?.hasPlus ? "text-[#ffcc00]" : "text-white/45"}`}>
-        {account ? (account.hasPlus ? "Яндекс Плюс активен" : "Без подписки Плюс (доступно только превью)") : "Загрузка..."}
+        {account ? (
+            account.hasPlus ? "Яндекс Плюс активен" : "Без подписки Плюс (доступно только превью)"
+        ) : failed ? (
+            <button
+                type="button"
+                onClick={refresh}
+                className="hover:text-[#ffcc00] transition-colors cursor-pointer"
+            >
+                Не удалось загрузить профиль · Повторить
+            </button>
+        ) : "Загрузка..."}
         </p>
         </div>
         </div>
@@ -634,7 +802,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
         className="flex items-center justify-between py-2 cursor-pointer"
         >
         <div className="flex items-center space-x-3">
-        <Radio className="w-4.5 h-4.5 sm:w-5 sm:h-5 aspect-square text-[#ffcc00] shrink-0" />
+        <Orbit className="w-4.5 h-4.5 sm:w-5 sm:h-5 aspect-square text-[#ffcc00] shrink-0" />
         <div>
         <span className="text-sm sm:text-base text-white font-bold block">Фоновый космос</span>
         <p className="text-[11px] sm:text-xs text-white/40 mt-0.5">Главный переключатель звездного неба</p>
@@ -661,7 +829,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
             <Sun className="w-4 h-4 sm:w-4.5 sm:h-4.5 aspect-square text-[#ffcc00] shrink-0" />
             <span className="text-xs sm:text-sm font-semibold">Общая яркость фонового свечения</span>
             </div>
-            <span className="text-xs font-mono font-bold text-white/70">{masterBrightness}%</span>
+            <EditableNumber value={masterBrightness} min={0} max={100} step={1} unit="%" onChange={(v) => { setMasterBrightness(v); localStorage.setItem("wyandexmusic_aura_brightness", String(v)); window.dispatchEvent(new Event("aura-settings-updated")); }} className="text-xs font-mono font-bold text-white/75 hover:text-white transition-colors cursor-text" />
             </div>
 
             <input
@@ -681,7 +849,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
         <ImageIcon className="w-4 h-4 sm:w-4.5 sm:h-4.5 aspect-square text-[#ffcc00] shrink-0" />
         <span className="text-xs sm:text-sm font-semibold">Яркость обложек треков</span>
         </div>
-        <span className="text-xs font-mono font-bold text-white/70">{coverBrightness}%</span>
+        <EditableNumber value={coverBrightness} min={0} max={100} step={1} unit="%" onChange={(v) => { setCoverBrightness(v); localStorage.setItem("wyandexmusic_cover_brightness", String(v)); window.dispatchEvent(new Event("cover-settings-updated")); }} className="text-xs font-mono font-bold text-white/75 hover:text-white transition-colors cursor-text" />
         </div>
 
         <input
@@ -702,7 +870,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
             <Activity className="w-4 h-4 sm:w-4.5 sm:h-4.5 aspect-square text-[#ffcc00] shrink-0" />
             <span className="text-xs sm:text-sm font-semibold">Скорость смены цвета фона</span>
             </div>
-            <span className="text-xs font-mono font-bold text-white/70">{transitionDuration} сек</span>
+            <EditableNumber value={transitionDuration} min={0.5} max={5} step={0.5} unit=" сек" onChange={(v) => { setTransitionDuration(v); localStorage.setItem("wyandexmusic_aura_transition", String(v)); window.dispatchEvent(new Event("aura-settings-updated")); }} className="text-xs font-mono font-bold text-white/75 hover:text-white transition-colors cursor-text" />
             </div>
 
             <input
@@ -722,7 +890,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
             <Gauge className="w-4 h-4 sm:w-4.5 sm:h-4.5 aspect-square text-[#ffcc00] shrink-0" />
             <span className="text-xs sm:text-sm font-semibold">Скорость анимации движения ауры</span>
             </div>
-            <span className="text-xs font-mono font-bold text-white/70">{animSpeed}x</span>
+            <EditableNumber value={animSpeed} min={0.5} max={2.5} step={0.25} unit="x" onChange={(v) => { setAnimSpeed(v); localStorage.setItem("wyandexmusic_aura_anim_speed", String(v)); window.dispatchEvent(new Event("aura-settings-updated")); }} className="text-xs font-mono font-bold text-white/75 hover:text-white transition-colors cursor-text" />
             </div>
 
             <input
@@ -750,7 +918,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
                 <div
                 key={item.key}
                 onClick={() => setCurrentSubpage(item.key)}
-                className="flex items-center justify-between py-2 sm:py-2.5 px-2 rounded-xl hover:bg-white/[0.04] transition-all cursor-pointer group"
+                className="flex items-center justify-between py-2.5 border-b border-white/[0.045] hover:translate-x-1 transition-all cursor-pointer group"
                 >
                 <div className="flex items-center space-x-3 sm:space-x-4">
                 <Icon className="w-4.5 h-4.5 sm:w-5 sm:h-5 aspect-square text-white/40 group-hover:text-[#ffcc00] transition-colors shrink-0" />
@@ -766,6 +934,7 @@ export default function SettingsView({ onLogout }: SettingsViewProps) {
         </div>
         </div>
         </div>
+
 
         <div className="pt-4 border-t border-white/[0.06]">
         <button

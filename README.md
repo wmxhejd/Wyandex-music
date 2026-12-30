@@ -12,6 +12,9 @@
 
 <img width="2208" height="1369" alt="изображение" src="https://github.com/user-attachments/assets/7a19f144-0301-4315-8ac2-4dcfcf9d2d02" />
 
+> [!NOTE]
+> **Отображение текстов песен пока в глубокой бете**
+
 ## Установка:
 ### 1 способ:
 ```bash

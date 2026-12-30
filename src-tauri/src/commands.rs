@@ -1047,40 +1047,136 @@ pub fn update_mpris_position(
 }
 
 #[tauri::command]
+pub fn audio_load(
+    url: String,
+    track_id: String,
+    autoplay: bool,
+    volume: f32,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let engine = lock_mutex(&state.audio)
+        .clone()
+        .ok_or_else(|| "Audio engine unavailable".to_string())?;
+    Ok(engine.load(url, track_id, autoplay, volume))
+}
+
+#[tauri::command]
+pub fn audio_play(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(engine) = lock_mutex(&state.audio).clone() {
+        engine.play();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn audio_pause(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(engine) = lock_mutex(&state.audio).clone() {
+        engine.pause();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn audio_seek(position_secs: f64, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(engine) = lock_mutex(&state.audio).clone() {
+        engine.seek(position_secs);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn audio_set_volume(volume: f32, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(engine) = lock_mutex(&state.audio).clone() {
+        engine.set_volume(volume);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn audio_stop(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(engine) = lock_mutex(&state.audio).clone() {
+        engine.stop();
+    }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+pub struct SinkInputInfo {
+    pub id: String,
+    pub volume_pct: u32,
+    pub muted: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub fn find_rust_sink_input() -> Option<SinkInputInfo> {
+    let output = std::process::Command::new("pactl")
+        .args(["list", "sink-inputs"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for block in text.split("Sink Input #").skip(1) {
+        if block.contains("WebKitWebProcess") {
+            continue;
+        }
+        let is_rust = block.contains("node.name = \"alsa_playback.wyandexmusic\"")
+            || block.contains("PipeWire ALSA [wyandexmusic]")
+            || block.contains("ALSA plug-in [wyandexmusic]");
+        if !is_rust {
+            continue;
+        }
+        let id = block.lines().next()?.trim().to_string();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let muted = block.contains("Mute: yes");
+        let vol_pct = block
+            .lines()
+            .find(|l| l.trim_start().starts_with("Volume:"))
+            .and_then(|line| {
+                line.split('%')
+                    .next()
+                    .and_then(|prefix| prefix.rsplit('/').next())
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            })
+            .map(|p| p.min(100))
+            .unwrap_or(100);
+        return Some(SinkInputInfo { id, volume_pct: vol_pct, muted });
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_rust_sink_input_volume(pct: u32) -> bool {
+    let clamped = pct.min(100);
+    let Some(info) = find_rust_sink_input() else {
+        return false;
+    };
+    if info.muted && clamped > 0 {
+        let _ = std::process::Command::new("pactl")
+            .args(["set-sink-input-mute", &info.id, "0"])
+            .status();
+    }
+    if info.volume_pct == clamped && !(info.muted && clamped > 0) {
+        return true;
+    }
+    std::process::Command::new("pactl")
+        .args([
+            "set-sink-input-volume",
+            &info.id,
+            &format!("{}%", clamped),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
 pub fn get_system_stream_volume() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        let output = std::process::Command::new("pactl")
-            .args(["list", "sink-inputs"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        for block in text.split("Sink Input #").skip(1) {
-            let is_wyandex = block.contains("application.name = \"wyandexmusic\"")
-                || block.contains("node.name = \"wyandexmusic\"");
-            if !is_wyandex || !block.contains("Corked: yes") {
-                continue;
-            }
-            if block.contains("Mute: yes") {
-                return Some(0);
-            }
-            let vol_pct = block
-                .lines()
-                .find(|l| l.trim_start().starts_with("Volume:"))
-                .and_then(|line| {
-                    line.split('%')
-                        .next()
-                        .and_then(|prefix| prefix.rsplit('/').next())
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                });
-            if let Some(pct) = vol_pct {
-                return Some(pct.min(100));
-            }
-        }
-        None
+        find_rust_sink_input().map(|info| if info.muted { 0 } else { info.volume_pct })
     }
     #[cfg(not(target_os = "linux"))]
     {

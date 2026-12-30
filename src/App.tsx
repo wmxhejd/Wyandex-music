@@ -7,7 +7,6 @@ import { LikesProvider } from "./context/LikesContext";
 import { applyFont, readFont, FONT_EVENT } from "./utils/fonts";
 import { attachWheelSliders } from "./utils/wheelSliders";
 import { clearHistoryCache } from "./components/HistoryView";
-import { suspendAudioKeepalive } from "./utils/audioKeepalive";
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -88,7 +87,6 @@ function App() {
   const handleLogout = async () => {
     try {
       clearHistoryCache();
-      suspendAudioKeepalive();
       await invoke("logout");
       setIsAuthenticated(false);
     } catch (error) {

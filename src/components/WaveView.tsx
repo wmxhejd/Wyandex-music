@@ -128,6 +128,31 @@ export default function WaveView({
 }: WaveViewProps) {
   const { isLiked, toggleLike } = useLikes();
   const [showVolume, setShowVolume] = useState(false);
+  const volCloseTimerRef = useRef<number | null>(null);
+  const openVolumePopover = () => {
+    if (volCloseTimerRef.current !== null) {
+      window.clearTimeout(volCloseTimerRef.current);
+      volCloseTimerRef.current = null;
+    }
+    setShowVolume(true);
+  };
+  const scheduleCloseVolumePopover = () => {
+    if (isVolDraggingRef.current) return;
+    if (volCloseTimerRef.current !== null) {
+      window.clearTimeout(volCloseTimerRef.current);
+    }
+    volCloseTimerRef.current = window.setTimeout(() => {
+      volCloseTimerRef.current = null;
+      if (!isVolDraggingRef.current) setShowVolume(false);
+    }, 140);
+  };
+  useEffect(() => {
+    return () => {
+      if (volCloseTimerRef.current !== null) {
+        window.clearTimeout(volCloseTimerRef.current);
+      }
+    };
+  }, []);
   const prevWaveVolRef = useRef(volume > 0 ? volume : 80);
   useEffect(() => {
     if (volume > 0) prevWaveVolRef.current = volume;
@@ -414,34 +439,47 @@ export default function WaveView({
 
           <div
             className="relative"
-            onWheel={(e) => {
-              e.preventDefault();
-              const next = Math.max(0, Math.min(100, Math.round(volume + (e.deltaY < 0 ? 5 : -5))));
-              onVolumeChange({ target: { value: String(next) }, currentTarget: { value: String(next) } } as unknown as React.ChangeEvent<HTMLInputElement>);
-            }}
-            onMouseEnter={() => setShowVolume(true)}
-            onMouseLeave={() => {
-              if (!isVolDraggingRef.current) setShowVolume(false);
-            }}
+            data-wheel-range="1"
+            onMouseEnter={openVolumePopover}
+            onMouseLeave={scheduleCloseVolumePopover}
           >
             <button type="button" onClick={handleToggleWaveMute} aria-label={volume <= 0 ? "Включить звук" : "Выключить звук"} className="nx-bare-btn text-white/42 hover:text-white">
               {volume <= 0 ? <VolumeX className="w-5 h-5 aspect-square shrink-0" /> : <Volume2 className="w-5 h-5 aspect-square shrink-0" />}
             </button>
             {showVolume && (
-              <div className="nx-menu nx-pop-in absolute left-1/2 -translate-x-1/2 bottom-full mb-3 py-3 px-2.5 rounded-lg z-50 flex flex-col items-center">
-                <span className="text-[11px] font-mono text-white/80 mb-2">{Math.round(volume)}%</span>
-                <div className="h-24 w-6 flex items-center justify-center">
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    value={volume}
-                    onMouseDown={handleVolDragStart}
-                    onTouchStart={handleVolDragStart}
-                    onChange={onVolumeChange}
-                    className="nx-range-white w-20 -rotate-90"
-                  />
+              <div
+                className="absolute left-1/2 -translate-x-1/2 top-full pt-2.5 z-50"
+                onMouseEnter={openVolumePopover}
+                onMouseLeave={scheduleCloseVolumePopover}
+              >
+                <div className="nx-pop-in origin-top flex items-center gap-2.5 w-[152px] drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]">
+                  <div className="relative flex-1 h-7 flex items-center group">
+                    <div className="w-full h-[5px] rounded-full bg-white/[0.18] overflow-hidden pointer-events-none">
+                      <div
+                        className="h-full rounded-full bg-white/90 transition-[background-color] duration-150 group-hover:bg-white"
+                        style={{ width: String(Math.max(0, Math.min(100, volume))) + "%" }}
+                      />
+                    </div>
+                    <div
+                      className="w-3.5 h-3.5 rounded-full bg-white shadow-[0_1px_8px_rgba(0,0,0,0.55)] absolute -translate-x-1/2 pointer-events-none transition-transform duration-150 group-hover:scale-110"
+                      style={{ left: String(Math.max(0, Math.min(100, volume))) + "%" }}
+                    />
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value={volume}
+                      onMouseDown={handleVolDragStart}
+                      onTouchStart={handleVolDragStart}
+                      onChange={onVolumeChange}
+                      aria-label={"Громкость: " + String(Math.round(volume)) + "%"}
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    />
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-white/80 w-8 text-right shrink-0 select-none">
+                    {Math.round(volume)}%
+                  </span>
                 </div>
               </div>
             )}

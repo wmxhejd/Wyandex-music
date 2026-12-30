@@ -18,13 +18,11 @@ pub fn reset_file_info_cooldown() {
 
 const SECRET_SALT: &str = "XGRjsaeHpOMIS23zpUtqxBiWhTXVeUQ8qAhscnPl";
 const LINUX_SECRET_KEY: &str = "uVNvVMAvdrvjtwN0VlhEt2";
-const CODECS: [&str; 7] = [
+const CODECS: [&str; 5] = [
     "flac",
     "flac-mp4",
     "aac",
     "aac-mp4",
-    "he-aac",
-    "he-aac-mp4",
     "mp3",
 ];
 const TRANSPORTS: [&str; 2] = ["raw", "encraw"];
@@ -147,6 +145,9 @@ impl YandexApiClient {
         if now_secs >= FILE_INFO_COOLDOWN_UNTIL.load(Ordering::Relaxed) {
             let mut candidates = Vec::new();
             candidates.push(requested_quality);
+            if requested_quality != "hq" {
+                candidates.push("hq");
+            }
             if requested_quality != "nq" {
                 candidates.push("nq");
             }

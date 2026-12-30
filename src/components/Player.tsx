@@ -9,6 +9,7 @@ import ExpandedPlayer from "./player/ExpandedPlayer";
 import BottomBar from "./player/BottomBar";
 import { ProviderItem } from "./player/MoreMenu";
 import { getCoverUrl as coverUrlOf } from "../utils/coverUrl";
+import type { RustAudioElement } from "../utils/rustAudio";
 
 interface PlayerProps {
   track: Track | null;
@@ -24,7 +25,7 @@ interface PlayerProps {
   onShuffleToggle: () => void;
   repeat: boolean;
   onRepeatToggle: () => void;
-  audioRef: React.RefObject<HTMLAudioElement | null>;
+  audioRef: React.RefObject<RustAudioElement | null>;
   onArtistClick?: (artistId: number) => void;
   hideBottomBar?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
@@ -144,7 +145,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     }
   }, [isExpanded, onExpandedChange]);
 
-  const clearSwitchingFlag = useCallback((el: HTMLAudioElement | null) => {
+  const clearSwitchingFlag = useCallback((el: RustAudioElement | null) => {
     if (switchingTimerRef.current !== null) {
       window.clearTimeout(switchingTimerRef.current);
       switchingTimerRef.current = null;
@@ -178,7 +179,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
     }
 
     const fetchUrl = async (refresh: boolean) => {
-      const quality = localStorage.getItem("wyandexmusic_audio_quality") || "lossless";
+      const quality = "lossless";
       return invoke<string>("get_stream_url", {
         trackId: track.id,
         quality,
@@ -217,13 +218,11 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
       if (epoch === null || currentRequestId !== activeRequestIdRef.current) return;
       if (audioRef.current !== el) return;
 
-      const streamUrl = `${baseUrl}&v=${epoch}`;
+      const streamUrl = baseUrl + "&v=" + String(epoch);
       el.volume = Math.pow(volumeRef.current / 100, 3);
       el.dataset.switching = "1";
       el.dataset.trackId = String(track.id);
       el.preload = "auto";
-      el.src = streamUrl;
-      el.load();
 
       switchingTimerRef.current = window.setTimeout(() => {
         if (el.dataset.trackId === String(track.id)) {
@@ -232,14 +231,14 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(({
         switchingTimerRef.current = null;
       }, 400);
 
-      if (playIntentRef.current) {
-        el.play().catch((e) => {
-          if (e.name !== "AbortError" && currentRequestId === activeRequestIdRef.current) {
-            clearSwitchingFlag(el);
-            onStreamError();
-          }
-        });
-      } else {
+      el.loadSource(streamUrl, String(track.id), playIntentRef.current).catch((e) => {
+        if (currentRequestId === activeRequestIdRef.current) {
+          console.error("Failed to load Rust audio:", e);
+          clearSwitchingFlag(el);
+          onStreamError();
+        }
+      });
+      if (!playIntentRef.current) {
         clearSwitchingFlag(el);
       }
     } catch (err) {

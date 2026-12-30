@@ -25,13 +25,13 @@ export default function VolumeSlider({ volume, onVolumeChange, isDraggingRef }: 
       <button type="button" onClick={handleToggleMute} aria-label={isMuted ? "Включить звук" : "Выключить звук"} className="text-white/72 hover:text-white transition-colors cursor-pointer shrink-0 flex items-center justify-center">
         {isMuted ? <VolumeX className="w-4 h-4 aspect-square shrink-0" /> : <Volume2 className="w-4 h-4 aspect-square shrink-0" />}
       </button>
-      <div className="relative w-16 sm:w-20 h-4 flex items-center">
-        <div className="w-full h-[3px] rounded-full bg-white/[0.24] overflow-hidden">
-          <div className="h-full bg-white/85" style={{ width: `${pct}%` }} />
+      <div className="relative w-20 sm:w-24 h-6 flex items-center">
+        <div className="w-full h-[4px] rounded-full bg-white/[0.2] overflow-hidden pointer-events-none">
+          <div className="h-full rounded-full bg-white/90 group-hover:bg-white transition-[background-color]" style={{ width: String(pct) + "%" }} />
         </div>
         <div
-          className="w-2.5 h-2.5 rounded-full bg-white absolute -translate-x-1/2 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"
-          style={{ left: `${pct}%` }}
+          className="w-3 h-3 rounded-full bg-white shadow-[0_1px_6px_rgba(0,0,0,0.5)] absolute -translate-x-1/2 opacity-85 group-hover:opacity-100 group-hover:scale-110 transition-all pointer-events-none"
+          style={{ left: String(pct) + "%" }}
         />
         <input
           type="range"

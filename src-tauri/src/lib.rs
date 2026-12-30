@@ -2,6 +2,7 @@ pub mod models;
 pub mod translit;
 pub mod api;
 pub mod proxy;
+pub mod audio_engine;
 #[cfg(target_os = "linux")]
 pub mod mpris;
 pub mod commands;
@@ -43,6 +44,7 @@ pub struct AppState {
     pub proxy_port: u16,
     #[cfg(target_os = "linux")]
     pub mpris_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<mpris::MprisCommand>>>,
+    pub audio: Mutex<Option<Arc<audio_engine::AudioEngine>>>,
 }
 
 #[derive(Clone)]
@@ -103,6 +105,7 @@ pub fn run() {
         proxy_port,
         #[cfg(target_os = "linux")]
         mpris_tx: Mutex::new(None),
+        audio: Mutex::new(None),
     };
 
     let builder = tauri::Builder::default();
@@ -123,6 +126,15 @@ pub fn run() {
             {
                 let tx = mpris::start_mpris(app.handle().clone());
                 *lock_mutex(&app.state::<AppState>().mpris_tx) = Some(tx);
+            }
+            {
+                let emit_handle = app.handle().clone();
+                let engine = Arc::new(audio_engine::AudioEngine::new(
+                    Arc::new(move |ev| {
+                        let _ = emit_handle.emit("audio-event", &ev);
+                    }),
+                ));
+                *lock_mutex(&app.state::<AppState>().audio) = Some(engine);
             }
             {
                 let handle = app.handle().clone();
@@ -194,6 +206,23 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "linux")]
+                let _ = window.with_webview(|webview| {
+                    use webkit2gtk::{CacheModel, SettingsExt, WebContextExt, WebViewExt};
+                    let wv = webview.inner();
+                    if let Some(ctx) = wv.context() {
+                        ctx.set_cache_model(CacheModel::DocumentViewer);
+                    }
+                    if let Some(settings) = wv.settings() {
+                        settings.set_enable_media(false);
+                        settings.set_enable_mediasource(false);
+                        settings.set_enable_webaudio(false);
+                        settings.set_enable_media_stream(false);
+                        settings.set_enable_media_capabilities(false);
+                        settings.set_enable_encrypted_media(false);
+                        settings.set_enable_dns_prefetching(false);
+                    }
+                });
                 let window_clone = window.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -249,6 +278,12 @@ pub fn run() {
             commands::update_mpris_volume,
             commands::get_system_stream_volume,
             commands::clear_mpris,
+            commands::audio_load,
+            commands::audio_play,
+            commands::audio_pause,
+            commands::audio_seek,
+            commands::audio_set_volume,
+            commands::audio_stop,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

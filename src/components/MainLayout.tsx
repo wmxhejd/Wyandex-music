@@ -42,7 +42,7 @@ import AuraBackground from "./player/AuraBackground";
 import TrackContextMenu from "./TrackContextMenu";
 import QueueDrawer from "./QueueDrawer";
 import { TrackActionsProvider } from "../context/TrackActionsContext";
-import { ensureAudioKeepalive } from "../utils/audioKeepalive";
+import { RustAudioElement, HAVE_CURRENT_DATA, NETWORK_LOADING, NETWORK_NO_SOURCE } from "../utils/rustAudio";
 import { useCoverColors } from "../hooks/useCoverColors";
 import { attachSmoothScroll } from "../utils/smoothScroll";
 import { Track } from "../types";
@@ -441,7 +441,10 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     )
   );
   const sessionSeenIdsRef = useRef(sessionSeenIds);
-  const audioRef = useRef<HTMLAudioElement>(null);
+  const audioRef = useRef<RustAudioElement | null>(null);
+  if (!audioRef.current) {
+    audioRef.current = new RustAudioElement();
+  }
   const lastMprisPosSentRef = useRef(0);
   const lastSavedTimeRef = useRef(0);
   const restoreAttemptRef = useRef(0);
@@ -741,7 +744,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
       const target = pendingRestoreSeekRef.current;
       if (target === null) return;
-      if (audio.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+      if (audio.readyState < HAVE_CURRENT_DATA) return;
       if (audio.seeking) return;
 
       const resolvedDur = resolveDuration(audio.duration, activeTrack.durationMs);
@@ -894,7 +897,23 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       localStorage.setItem("wyandexmusic_volume", String(clampedVal));
     };
 
+    audio.connect();
+    const handleStatePlay = () => {
+      if (!isEventForTrack(audio.dataset.trackId, currentTrackRef.current?.id)) return;
+      setIsPlaying(true);
+    };
+    const handleStatePause = () => {
+      if (audio.ended || audio.dataset.switching === "1") return;
+      if (!isEventForTrack(audio.dataset.trackId, currentTrackRef.current?.id)) return;
+      if (audio.readyState === 0 && audio.networkState === NETWORK_LOADING) return;
+      setIsPlaying(false);
+    };
+    const handleStateCanPlay = () => {
+      delete audio.dataset.switching;
+    };
+    audio.addEventListener("play", handleStatePlay);
     audio.addEventListener("playing", handlePlaying);
+    audio.addEventListener("pause", handleStatePause);
     audio.addEventListener("pause", handlePause);
     const handleBeforeUnload = () => {
       persistSnapshot(pendingRestoreSeekRef.current ?? audio.currentTime);
@@ -903,21 +922,26 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     audio.addEventListener("timeupdate", handleTime);
     audio.addEventListener("seeked", handleSeeked);
     audio.addEventListener("loadedmetadata", handleLoadedMetadata);
+    audio.addEventListener("canplay", handleStateCanPlay);
     audio.addEventListener("canplay", applyPendingRestoreSeek);
     audio.addEventListener("ended", handleEnd);
     audio.addEventListener("volumechange", handleVol);
     window.addEventListener("beforeunload", handleBeforeUnload);
 
     return () => {
+      audio.removeEventListener("play", handleStatePlay);
       audio.removeEventListener("playing", handlePlaying);
+      audio.removeEventListener("pause", handleStatePause);
       audio.removeEventListener("pause", handlePause);
       audio.removeEventListener("timeupdate", handleTime);
       audio.removeEventListener("seeked", handleSeeked);
       audio.removeEventListener("loadedmetadata", handleLoadedMetadata);
+      audio.removeEventListener("canplay", handleStateCanPlay);
       audio.removeEventListener("canplay", applyPendingRestoreSeek);
       audio.removeEventListener("ended", handleEnd);
       audio.removeEventListener("volumechange", handleVol);
       window.removeEventListener("beforeunload", handleBeforeUnload);
+      audio.disconnect();
     };
   }, [dispatchPlay, finishActivePlaySession, getSessionPlayedSeconds, startNewPlaySession, playbackSourceTitle]);
 
@@ -1073,8 +1097,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       }
       if (upcoming.length === 0) return;
 
-      const quality =
-        localStorage.getItem("wyandexmusic_audio_quality") || "lossless";
+      const quality = "lossless";
 
       const firstCover = coverUrlOf(upcoming[0].coverUri, 600);
       if (firstCover) {
@@ -1141,7 +1164,6 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       : fromQueue.findIndex((t) => String(t.id) === String(track.id));
 
     pendingRestoreSeekRef.current = null;
-    ensureAudioKeepalive();
     playIntentRef.current = true;
     consecutiveErrorsRef.current = 0;
     trackRetryTrackIdRef.current = null;
@@ -1449,7 +1471,6 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       return;
     }
 
-    ensureAudioKeepalive();
     playIntentRef.current = true;
     setIsPlaying(true);
 
@@ -1464,7 +1485,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
     const hasSource = Boolean(audio.getAttribute("src"));
     const hasError = Boolean(audio.error);
-    const noSource = audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE;
+    const noSource = audio.networkState === NETWORK_NO_SOURCE;
 
     if (!hasSource || hasError || noSource) {
       playerRef.current?.retryLoad(true);
@@ -1473,7 +1494,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
 
     if (
       pendingRestoreSeekRef.current !== null &&
-      audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      audio.readyState >= HAVE_CURRENT_DATA &&
       !audio.seeking
     ) {
       const target = pendingRestoreSeekRef.current;
@@ -1606,7 +1627,6 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     const nextTrack = currentList[nextIndex];
     if (!nextTrack) return;
 
-    ensureAudioKeepalive();
     pendingRestoreSeekRef.current = null;
     playIntentRef.current = true;
     trackRetryTrackIdRef.current = null;
@@ -1672,7 +1692,6 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     const prevTrack = currentQ[prevIndex];
     if (!prevTrack) return;
     pendingRestoreSeekRef.current = null;
-    ensureAudioKeepalive();
 
     playIntentRef.current = true;
     consecutiveErrorsRef.current = 0;
@@ -1851,14 +1870,14 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
   }, []);
 
   useEffect(() => {
-    if (!navigator.userAgent.includes("Linux") || isPlaying || !currentTrack) return;
+    if (!navigator.userAgent.includes("Linux") || !currentTrack) return;
 
     let cancelled = false;
     let busy = false;
     let lastSeenSysVol: number | null = null;
 
     const poll = () => {
-      if (cancelled || busy || document.hidden || isDraggingVolRef.current) return;
+      if (cancelled || busy || document.hidden || isDraggingVolRef.current || performance.now() - lastInAppVolumeAtRef.current < 700) return;
       busy = true;
       void invoke<number | null>("get_system_stream_volume")
         .then((sysVol) => {
@@ -1888,7 +1907,7 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [isPlaying, currentTrack?.id]);
+  }, [currentTrack?.id]);
 
   const handlePlayNext = useCallback((track: Track) => {
     likedPlaybackIntentRef.current += 1;
@@ -2180,38 +2199,28 @@ export default function MainLayout({ onLogout }: MainLayoutProps) {
     };
   }, [goBack, handleNavigateForward, trackMenu, isQueueOpen]);
 
+  const handleStreamErrorRef = useRef(handleStreamError);
+  handleStreamErrorRef.current = handleStreamError;
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const onErr = () => {
+      const active = currentTrackRef.current;
+      if (!active || !isEventForTrack(audio.dataset.trackId, active.id)) return;
+      delete audio.dataset.switching;
+      handleStreamErrorRef.current();
+    };
+    audio.addEventListener("error", onErr);
+    return () => {
+      audio.removeEventListener("error", onErr);
+    };
+  }, []);
+
   return (
     <TrackActionsProvider value={trackActionsValue}>
 
     <div className="flex h-screen w-screen bg-[var(--bg-primary)] overflow-hidden select-none relative" style={{ "--aura-c1": activeAuraColors.c1, "--aura-c2": activeAuraColors.c2, "--aura-c3": activeAuraColors.c3 } as React.CSSProperties}>
-    <audio
-    ref={audioRef}
-    id="main-audio"
-    preload="auto"
-    onPlay={() => {
-      const el = audioRef.current;
-      if (!el || !isEventForTrack(el.dataset.trackId, currentTrackRef.current?.id)) return;
-      setIsPlaying(true);
-    }}
-    onPause={() => {
-      const el = audioRef.current;
-      if (!el || el.ended || el.dataset.switching === "1") return;
-      if (!isEventForTrack(el.dataset.trackId, currentTrackRef.current?.id)) return;
-      if (el.readyState === 0 && el.networkState === HTMLMediaElement.NETWORK_LOADING) return;
-      setIsPlaying(false);
-    }}
-    onCanPlay={() => {
-      const el = audioRef.current;
-      if (el) delete el.dataset.switching;
-    }}
-    onError={() => {
-      const el = audioRef.current;
-      const active = currentTrackRef.current;
-      if (!el || !active || !isEventForTrack(el.dataset.trackId, active.id)) return;
-      delete el.dataset.switching;
-      handleStreamError();
-    }}
-    />
+
 
     <AuraBackground
     colors={activeAuraColors}

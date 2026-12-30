@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 pub const API_BASE: &str = "https://api.music.yandex.net";
-pub const CLIENT_HEADER: &str = "YandexMusicDesktopApp";
+pub const CLIENT_HEADER: &str = "YandexMusicDesktopAppLinux/5.128.0";
 pub const USER_AGENT: &str = "YandexMusic/5.128.0 (Linux; Desktop)";
 
 #[derive(Clone)]
